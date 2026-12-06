@@ -228,6 +228,25 @@ def label_record(record: dict, problem: Problem, tokenizer) -> list[StepGrade]:
     return grade_steps(problem.expression, lines, complete=record.get("complete", "\n\n" in completion))
 
 
+def build_graph_retrying(model, tokens: torch.Tensor, pos: int, min_batch_size: int = 8, **kw):
+    """``build_graph``, halving the attribution batch size after each CUDA out-of-memory error (long prefixes need
+    more memory; the batch size changes speed, not the graph). Returns ``(graph, batch_size used)``."""
+    import gc
+
+    batch_size = kw.pop("batch_size", ATTRIBUTION_KW["batch_size"])
+    while True:
+        try:
+            return build_graph(model, tokens, pos, batch_size=batch_size, **kw), batch_size
+        except torch.OutOfMemoryError:
+            if batch_size // 2 < min_batch_size:
+                raise
+        batch_size //= 2  # outside the except block, so the failed attempt's tensors can be freed
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print(f"out of memory at pos {pos}: retrying with batch size {batch_size}", flush=True)
+
+
 def step_kind(grade: StepGrade, step: dict) -> str:
     """"compute", or for a step that computes nothing (``problems.is_restatement``): "restatement" (the first
     line restates the problem) or "repeat" (the model repeats its previous line)."""
@@ -254,12 +273,14 @@ def build_dataset(model, records, problems: dict[str, Problem], out_dir: str | P
     graph file (``graphs/{pid}_s{step}_p{pos}.pt``). Steps that compute nothing are built too, as a control,
     with ``kind`` "restatement" or "repeat" (``step_kind``). Resumable: (step, anchor) rows already in
     ``out_dir/manifest.jsonl`` are skipped. Scoring and saving run in a background thread while the GPU
-    attributes the next graph.
+    attributes the next graph. A graph that runs out of GPU memory is retried at a smaller batch size
+    (``build_graph_retrying``).
 
     Row: ``graph_path, mask_path`` (None for "compact": re-pruned at load), ``problem_id, step_idx, anchor,
     pos, label, kind, storage``, ``anchor_ok`` (the rank-1 logit is ``tokens[pos]``, as greedy decoding
-    implies), ``n_logits, top1_prob, n_active`` (active features before the cap), ``replacement_score,
-    completeness_score``, ``seconds`` (attribution) and ``save_seconds``. Paths are relative to ``out_dir``.
+    implies), ``n_logits, top1_prob, n_active`` (active features before the cap), ``batch_size`` (attribution),
+    ``replacement_score, completeness_score``, ``seconds`` (attribution) and ``save_seconds``. Paths are
+    relative to ``out_dir``.
     """
     if storage not in ("full", "compact"):
         raise ValueError(f"storage must be 'full' or 'compact', got {storage!r}")
@@ -301,7 +322,7 @@ def build_dataset(model, records, problems: dict[str, Problem], out_dir: str | P
                         by_pos.setdefault(pos, []).append(anchor)
                 for pos, names in by_pos.items():
                     t = time.perf_counter()
-                    graph = build_graph(model, tokens, pos, **attr_kw)
+                    graph, batch_size = build_graph_retrying(model, tokens, pos, **attr_kw)
                     name = f"{pid}_s{grade.step_idx}_p{pos}"
                     row = {"graph_path": f"graphs/{name}.pt",
                            "mask_path": f"masks/{name}.pt" if storage == "full" else None,
@@ -309,7 +330,8 @@ def build_dataset(model, records, problems: dict[str, Problem], out_dir: str | P
                            "kind": step_kind(grade, step), "storage": storage,
                            "anchor_ok": int(graph.logit_token_ids[0]) == int(tokens[pos]),
                            "n_logits": len(graph.logit_targets), "top1_prob": float(graph.logit_probabilities[0]),
-                           "n_active": len(graph.active_features), "seconds": time.perf_counter() - t}
+                           "n_active": len(graph.active_features), "batch_size": batch_size,
+                           "seconds": time.perf_counter() - t}
                     if pending is not None:
                         pending.result()  # at most one graph waits: bounds memory and surfaces errors
                     pending = pool.submit(save, graph, [{**row, "anchor": a} for a in names])

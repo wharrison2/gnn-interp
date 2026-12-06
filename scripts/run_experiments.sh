@@ -16,6 +16,8 @@ DTYPE=${DTYPE:-bfloat16}  # float32 does not fit an L4 (24 GB): attribution OOMs
 STEPS=${STEPS:-fetch batch dataset}
 CALIB=${CALIB:-${BUCKET:-}/runs/gnn-vm}
 SYNC_MINUTES=${SYNC_MINUTES:-10}
+# Fewer CUDA out-of-memory errors from fragmentation (long prefixes need large blocks); see build_graph_retrying.
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 read -ra steps <<< "$STEPS"
 # step name -> experiment + args. *_it steps (instruct model): with the current prompt the instruct model
 # ignores the step format (2026-11-16); run them explicitly if the prompt changes.

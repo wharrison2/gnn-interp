@@ -189,6 +189,22 @@ def test_build_dataset_anchors_kinds_resume_and_load(tmp_path, monkeypatch):
     assert (n_tokens(final[0]), n_tokens(mins[0])) == (6, 4) and [d.kind for d in ctrl] == ["restatement"]
 
 
+def test_build_graph_retrying_halves_batch_size_on_oom(monkeypatch):
+    tried = []
+
+    def fake(model, tokens, pos, batch_size, **kw):
+        tried.append(batch_size)
+        if batch_size > 16:
+            raise torch.OutOfMemoryError("fake")
+        return "graph"
+
+    monkeypatch.setattr(attribution, "build_graph", fake)
+    assert attribution.build_graph_retrying(None, torch.arange(4), 3, batch_size=64) == ("graph", 16)
+    assert tried == [64, 32, 16]
+    with pytest.raises(torch.OutOfMemoryError):
+        attribution.build_graph_retrying(None, torch.arange(4), 3, batch_size=64, min_batch_size=32)
+
+
 def test_build_graph_rejects_wrong_logit_count(monkeypatch):
     import types
 
