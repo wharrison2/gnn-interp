@@ -184,12 +184,27 @@ def evaluate(expr: str) -> int | None:
 
     Thousands separators (``619,108``) are accepted: the model writes them for large numbers.
     """
-    expr = expr.replace("×", "*").replace("−", "-").strip().rstrip(".").strip()
-    expr = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", expr)
     try:
-        return _eval_tree(_parse_tree(expr))
+        return _eval_tree(_parse_tree(_normalise(expr)))
     except (ValueError, RecursionError):
         return None
+
+
+def _normalise(expr: str) -> str:
+    """``×``/``−`` as ``*``/``-``, no trailing period, thousands separators removed."""
+    expr = expr.replace("×", "*").replace("−", "-").strip().rstrip(".").strip()
+    return re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", expr)
+
+
+def is_restatement(line: str, prev_line: str) -> bool:
+    """True if ``line`` repeats ``prev_line``'s numbers and operators unchanged: the step computes nothing.
+
+    Two cases: a first line that restates the problem (``18 + 1 - 3`` -> ``= 18 + 1 - 3``), and a model stuck
+    repeating its previous line until the length limit (calibration: 9 and 33 steps). Spacing, a leading ``=``
+    and thousands separators are ignored. Such steps are kept as a control, not as labelled data.
+    """
+    terms = lambda s: re.findall(r"\d+|[-+*()]", _normalise(s.strip().lstrip("=")))  # noqa: E731
+    return terms(line) == terms(prev_line)
 
 
 def grade_steps(expression: str, lines: list[str], complete: bool = True) -> list[StepGrade]:

@@ -163,6 +163,58 @@ def test_precision_check(tmp_path, monkeypatch):
     assert len(out["generations"]) == 4 and out["generations"][0]["bfloat16"] == "= 1"
 
 
+def test_select_problems_tops_up_short_levels():
+    rows = ([_row(f"e{i}", "easy", 0, int(i == 0)) for i in range(10)]
+            + [_row(f"m{i}", "medium", 0, int(i < 5)) for i in range(10)] + [_row("m9", "medium", 1, None)])
+    sel = experiments.select_problems(rows, n_per_level=6, n_wrong=3)
+    assert len(sel["easy"]) == 6 and "e0" in sel["easy"]  # only 1 wrong problem: topped up with 5 correct
+    assert len(sel["medium"]) == 6 and sum(p in {f"m{i}" for i in range(5)} for p in sel["medium"]) == 3
+    assert sel == experiments.select_problems(rows, 6, 3)
+
+
+@pytest.mark.needs_circuit_tracer
+def test_build_graph_dataset_end_to_end(tmp_path, monkeypatch):
+    """Calibration run -> selection -> anchors + residuals -> graphs -> manifest -> loaded Data, with a fake
+    model (``FakeLM``) and fake attribution; a rerun then reuses everything."""
+    pytest.importorskip("circuit_tracer")
+    import json
+
+    import torch
+
+    from gnn_interp import attribution, gemma, graph_data, jsonl
+    from tests.synthetic import TOKEN_CLASSES, FakeLM, fake_build_graph, make_calibration_dir
+
+    spec = {"e0": ("easy", "wrong"), "e1": ("easy", "right"), "e2": ("easy", "restate"),
+            "m0": ("medium", "wrong"), "m1": ("medium", "wrong"), "m2": ("medium", "right")}
+    calib = make_calibration_dir(tmp_path / "bal", spec)
+    model, build = FakeLM(), fake_build_graph()
+    _, conf = experiments.step_confidence(model, calib)  # the calibration run's confidence numbers
+    jsonl.append(tmp_path / "confidence.jsonl", *conf)
+    monkeypatch.setattr(attribution, "build_graph", build)
+    monkeypatch.setattr(gemma, "residual_stream", lambda m, tokens, pos: torch.zeros(len(pos), 4, 2).half())
+    out = tmp_path / "ds"
+    s = experiments.build_graph_dataset(model, calib, out, n_per_level=2, n_wrong=1,
+                                        confidence=tmp_path / "confidence.jsonl")
+
+    sel = json.loads((out / "selection.json").read_text())
+    assert [len(v) for v in sel.values()] == [2, 2] and "e0" in sel["easy"]
+    assert len(jsonl.read(out / "line_probs.jsonl")) == 12  # every labelled calibration step, selected or not
+    assert s["label_mismatch_vs_calibration"] == 0 and s["anchor_ok"] == 1 and s["n_logits"] == [3]
+    vs = s["vs_confidence_run"]
+    assert vs["n"] == 12 and vs["max_abs_diff_p_final"] < 1e-6 and vs["max_abs_diff_p_min_line"] < 1e-6
+    # 4 problems x 2 steps x 2 anchors; FakeLM's least-confident token is never the final one, so 16 graphs
+    assert s["rows"] == s["graphs"] == len(build.calls) == 16
+    assert s["min_anchor"]["label_1"]["n"] == 3 and s["min_anchor"]["label_1"]["same_as_final"] == 0
+    resid = torch.load(out / "resid" / f"{sel['easy'][0]}.pt")
+    assert len(resid["keys"]) == resid["resid"].shape[0] == 4
+
+    experiments.build_graph_dataset(model, calib, out, n_per_level=2, n_wrong=1)  # rerun: nothing rebuilt
+    assert len(build.calls) == 16
+    data = graph_data.load_dataset(out / "manifest.jsonl", out / "records", TOKEN_CLASSES, 4, anchor="min")
+    n_compute = sum(r["anchor"] == "min" and r["kind"] == "compute" for r in jsonl.read(out / "manifest.jsonl"))
+    assert len(data) == n_compute > 0 and all(d.anchor == "min" for d in data)
+
+
 def test_probe_baseline_finds_signal(tmp_path):
     import torch
 

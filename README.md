@@ -11,9 +11,13 @@ Predict whether an arithmetic step written by Gemma 2 2B is correct, from its at
 - `train`: training and evaluation loops.
 - `metrics`: classification metrics (positive class = incorrect step).
 - `problems`: arithmetic problem generation, few-shot prompts, step grading (labels).
-- `attribution`: build + prune attribution graphs per labelled step, write the dataset manifest.
+- `attribution`: build + prune attribution graphs per labelled step (at its final and least-confident token),
+  write the dataset manifest.
 - `experiments`: calibration runs that size the real run (memory, class balance + residual stream, attribution
-  batch size, fp32 vs bf16, attribution time and graph size/quality, GNN epoch time, CV dry run, residual probe); `python -m gnn_interp.experiments --help`.
+  batch size, fp32 vs bf16, attribution time and graph size/quality, GNN epoch time, CV dry run, residual probe),
+  and `dataset` (graphs at both anchors for problems selected from a calibration run); `python -m
+  gnn_interp.experiments --help`.
+- `jsonl`, `analysis`: interruption-safe jsonl files; text-only error analysis and trivial baselines.
 
 ## Install
 ```
@@ -40,8 +44,8 @@ Then run from the repo root (`from gnn_interp import ...`).
 
 ## GPU VM (Google Cloud)
 `scripts/`: `create_vm.sh` (local; 1x L4 VM, needs `PROJECT`), `setup_vm.sh` (on the VM from the repo root; needs
-`HF_TOKEN` in the environment or `.env`, which is gitignored), `run_experiments.sh` (all calibration experiments;
-optional `BUCKET` to sync `runs/`). Usage is in each script's header.
+`HF_TOKEN` in the environment or `.env`, which is gitignored), `run_experiments.sh` (experiment steps in order,
+default `STEPS="fetch batch dataset"`; optional `BUCKET` to sync `runs/`). Usage is in each script's header.
 
 Spot VMs (`SPOT=1 create_vm.sh`): a preempted VM stops with its disk; a Cloud Scheduler job (`autostart.sh`)
 restarts it every 5 min, and `vm_startup.sh` re-enables swap and relaunches the interrupted step from

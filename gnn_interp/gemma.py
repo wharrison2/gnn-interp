@@ -111,6 +111,40 @@ def step_final_positions(tokens: torch.Tensor, tokenizer, n_prompt: int, prefix:
 
 
 @torch.no_grad()
+def token_probs(model, tokens: torch.Tensor) -> torch.Tensor:
+    """``p[i]``: the model's probability of ``tokens[i]`` given ``tokens[:i]``, from one forward pass (``p[0] = 1``).
+
+    ``p[pos]`` is the probability of the graph target for an anchor at ``pos``.
+    """
+    lp = model(tokens[None].to(model.cfg.device))[0, :-1].float().log_softmax(-1)
+    p = torch.ones(len(tokens))
+    p[1:] = lp.gather(1, tokens[1:, None].to(lp.device)).squeeze(1).exp().cpu()
+    return p
+
+
+def line_start(tokens: torch.Tensor, tokenizer, pos: int) -> int:
+    """Index of the first token on ``pos``'s line (the token after the last newline before it)."""
+    start = pos
+    while start > 1 and "\n" not in tokenizer.decode(tokens[start - 1]):
+        start -= 1
+    return start
+
+
+def add_anchors(record: dict, tokenizer, probs: torch.Tensor) -> dict:
+    """Add both graph anchors to each step of a ``run_problems`` record (in place; returns the record).
+
+    ``pos`` (the line's last digit token) is the "final" anchor. Added per step: ``line_start``, ``line_probs``
+    (``probs`` of tokens ``line_start..pos``, as in ``experiments.step_confidence``'s minimum) and ``pos_min``,
+    the least-confident of those tokens (the first one on ties): the "min" anchor.
+    """
+    for s in record["steps"]:
+        start = line_start(record["tokens"], tokenizer, s["pos"])
+        lp = probs[start: s["pos"] + 1]
+        s["line_start"], s["line_probs"], s["pos_min"] = start, lp.tolist(), start + int(lp.argmin())
+    return record
+
+
+@torch.no_grad()
 def error_norms(model, tokens: torch.Tensor) -> torch.Tensor:
     """Per-(layer, position) transcoder error norms ``||mlp_out - reconstruction||``, (n_layers, n_pos).
 

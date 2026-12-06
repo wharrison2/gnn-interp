@@ -31,10 +31,15 @@ def _labels(data_list) -> np.ndarray:
 
 
 def _matrix_fit_predict(X: np.ndarray, y: np.ndarray, make_model) -> FitPredict:
-    """FitPredict over precomputed rows ``X``: fit ``make_model(seed)`` on train rows, return P(y=1)."""
+    """FitPredict over precomputed rows ``X``: fit ``make_model(seed)`` on train rows, return P(y=1).
+
+    Columns with no value (all NaN) in the train rows are dropped: they carry no information, and
+    scikit-learn >= 1.9 gradient boosting raises on them.
+    """
     def fit_predict(train_idx, test_idx, seed):
-        model = make_model(seed).fit(X[train_idx], y[train_idx])
-        return model.predict_proba(X[test_idx])[:, 1]
+        keep = ~np.isnan(X[train_idx]).all(0)
+        model = make_model(seed).fit(X[train_idx][:, keep], y[train_idx])
+        return model.predict_proba(X[test_idx][:, keep])[:, 1]
     return fit_predict
 
 

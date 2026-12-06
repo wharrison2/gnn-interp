@@ -124,3 +124,15 @@ def test_evaluate_thousands_separators():
     assert P.evaluate("619,108 + 200,114 + 583") == 819805
     assert P.evaluate("1,234,567 - 7") == 1234560
     assert P.evaluate("12,34 + 1") is None  # not a thousands group
+
+
+@pytest.mark.parametrize("line, prev, expected", [
+    ("= 18 + 1 - 3", "18 + 1 - 3", True),                    # first line restates the problem
+    ("= (131 + 760) * 763", "= (131 + 760) * 763", True),    # the model repeats its previous line
+    ("= 1,211 * 3", "= 1211 * 3", True),                      # thousands separator ignored
+    ("= 19 - 3", "18 + 1 - 3", False),
+    ("= 2 * (32 + 17 - 47)", "2 * (32 + 21 - 47)", False),    # miscopied operand: a real (wrong) step
+    ("= 89 * 19 + 49 * 1", "89 * 19 + 49", False),
+])
+def test_is_restatement(line, prev, expected):
+    assert P.is_restatement(line, prev) is expected

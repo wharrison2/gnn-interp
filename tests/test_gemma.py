@@ -88,3 +88,24 @@ def test_generate_stops_base_and_chat():
     assert tokens.tolist() == [0, 1, 1, 3, 1] and complete and chat.kwargs["eos_token_id"] == 4
     tokens, complete = generate(FakeGenModel("gemma-2-2b-it", [1, 2]), "p")
     assert tokens.tolist() == [0, 1, 1, 2] and not complete
+
+
+def test_token_probs_reads_each_written_token():
+    from gnn_interp.gemma import token_probs
+    from tests.synthetic import FakeLM
+
+    model, tokens = FakeLM(), torch.tensor([0, 1, 2, 3, 4, 5])
+    expected = [1.0] + [FakeLM.prob(i) for i in range(1, 6)]
+    assert token_probs(model, tokens).tolist() == pytest.approx(expected, abs=1e-6)
+
+
+def test_add_anchors_picks_least_confident_line_token():
+    from gnn_interp.gemma import add_anchors
+
+    vocab = ["<bos>", "2+3", "\n", "=", "5", "\n", "=", "1", "2", "\n\n"]
+    rec = {"tokens": torch.arange(len(vocab)), "steps": [{"pos": 4}, {"pos": 8}]}
+    probs = torch.tensor([1, .5, .5, .9, .3, .5, .95, .4, .99, 1.])
+    add_anchors(rec, FakeTok(vocab), probs)
+    s0, s1 = rec["steps"]
+    assert (s0["line_start"], s0["pos_min"]) == (3, 4) and s0["line_probs"] == pytest.approx([.9, .3])
+    assert (s1["line_start"], s1["pos_min"]) == (6, 7) and s1["line_probs"] == pytest.approx([.95, .4, .99])

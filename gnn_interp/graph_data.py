@@ -12,13 +12,14 @@ Token identity is never a feature; the operands reach the GNN only through the g
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import numpy as np
 import torch
 from torch_geometric.data import Data
 from torch_geometric.utils import subgraph
+
+from . import jsonl
 
 FEATURE, ERROR, TOKEN, LOGIT = 0, 1, 2, 3
 N_TYPES, N_TOKEN_CLASSES, TOP_K = 4, 3, 5
@@ -301,33 +302,42 @@ def ablate(data: Data, mode: str, seed: int = 0) -> Data:
 
 def load_dataset(manifest: str | Path, records_dir: str | Path, token_classes: torch.Tensor,
                  n_pca: int = 8, prune: bool = False, node_threshold: float = 0.8,
-                 edge_threshold: float = 0.98) -> list[Data]:
-    """Load every graph listed in a manifest (jsonl; see INTERFACE.md).
+                 edge_threshold: float = 0.98, anchor: str = "final", kinds=("compute",)) -> list[Data]:
+    """Load the graphs of one ``anchor`` and the given ``kinds`` from a manifest (``attribution.build_dataset``).
 
-    Rows: ``{graph_path, problem_id, step_idx, label[, mask_path, storage]}``, paths relative to the
-    manifest. "full" rows (the default): ``mask_path`` holds ``{"node_mask", "edge_mask"}``, else
-    ``prune`` applies. "compact" rows are re-pruned at ``node_threshold``/``edge_threshold``.
-    Error norms and the step text come from ``records_dir/{problem_id}.pt`` (``gemma.run_problems``).
+    Rows: ``{graph_path, problem_id, step_idx, label[, mask_path, storage, anchor, pos, kind, anchor_ok]}``,
+    paths relative to the manifest. Rows without ``anchor``/``kind`` count as "final"/"compute". Rows whose
+    graph target is not the written token (``anchor_ok`` false) are skipped with a warning. "full" rows (the
+    default storage): ``mask_path`` holds ``{"node_mask", "edge_mask"}``, else ``prune`` applies. "compact"
+    rows are re-pruned at ``node_threshold``/``edge_threshold``. Error norms (cut to the anchor's ``pos``)
+    and the step text come from ``records_dir/{problem_id}.pt`` (``gemma.run_problems``).
     """
     from circuit_tracer.graph import Graph
 
     manifest, records_dir = Path(manifest), Path(records_dir)
     records, out = {}, []
-    for row in map(json.loads, manifest.read_text().splitlines()):
+    for row in jsonl.read(manifest):
+        if row.get("anchor", "final") != anchor or row.get("kind", "compute") not in kinds:
+            continue
+        if not row.get("anchor_ok", True):
+            print(f"warning: skipping {row['graph_path']}: its rank-1 logit is not the written token")
+            continue
         pid = row["problem_id"]
         if pid not in records:
             records[pid] = torch.load(records_dir / f"{pid}.pt", weights_only=False)
         step = records[pid]["steps"][row["step_idx"]]
+        norms = step["error_norms"] if "pos" not in row else step["error_norms"][:, : row["pos"]]
         path = manifest.parent / row["graph_path"]
         if row.get("storage", "full") == "compact":
-            d = compact_to_data(torch.load(path, weights_only=False), row["label"], step["error_norms"],
+            d = compact_to_data(torch.load(path, weights_only=False), row["label"], norms,
                                 token_classes, n_pca, node_threshold, edge_threshold)
         else:
             masks = (torch.load(manifest.parent / row["mask_path"], weights_only=False)
                      if row.get("mask_path") else {})
-            d = graph_to_data(Graph.from_pt(str(path)), row["label"], step["error_norms"], token_classes,
+            d = graph_to_data(Graph.from_pt(str(path)), row["label"], norms, token_classes,
                               n_pca, masks.get("node_mask"), masks.get("edge_mask"), prune)
         d.problem_id, d.step_idx = pid, row["step_idx"]
+        d.anchor, d.kind = row.get("anchor", "final"), row.get("kind", "compute")
         d.line, d.prev_line = step["line"], step.get("prev_line", "")
         out.append(d)
     return out

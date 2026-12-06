@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
-# Calibration experiments (gnn_interp.experiments) in order, from the repo root. Each step logs to
-# runs/<step>.log; if BUCKET is set, runs/ is synced to $BUCKET/runs/<short hostname> every SYNC_MINUTES
-# (default 10) during a step and after it. Rerunning resumes (balance/sizes/store skip finished rows, cv
+# Experiment steps (gnn_interp.experiments) in order, from the repo root. Each step logs to runs/<step>.log
+# (appended on resume); if BUCKET is set, runs/ is synced to $BUCKET/runs/<short hostname> every SYNC_MINUTES
+# (default 10) during a step and after it. Rerunning resumes (balance/sizes/store/dataset skip finished rows, cv
 # reuses finished folds). Run inside tmux. DTYPE (default bfloat16) is the model precision.
+# STEPS picks the steps. Default "fetch batch dataset", the first dataset run: fetch copies the calibration
+# run's generations and confidence numbers from $CALIB (default $BUCKET/runs/gnn-vm) into runs/; batch times
+# attribution batch sizes; dataset builds the graphs. The calibration run (2026-11-15) used
+# STEPS="memory balance batch sizes store confidence gnn cv probe".
+# Also written: runs/pip_freeze.txt (installed versions) and runs/gpu_util.csv (GPU use every 30 s).
 # Preemption: runs/.resume records the current step and settings; scripts/vm_startup.sh relaunches from it
 # on boot. It is removed when the run finishes or a step fails (kept if the step was killed by a signal).
-# Usage: BUCKET=gs://my-bucket [SKIP="step ..."] bash scripts/run_experiments.sh [first_step]
+# Usage: BUCKET=gs://my-bucket [STEPS="step ..."] [SKIP="step ..."] bash scripts/run_experiments.sh [first_step]
 set -euo pipefail
 DTYPE=${DTYPE:-bfloat16}  # float32 does not fit an L4 (24 GB): attribution OOMs
-# step name -> experiment + args. *_it steps (instruct model) are not in the default order: with the current
-# prompt the instruct model ignores the step format (2026-11-16); run them explicitly if the prompt changes.
+STEPS=${STEPS:-fetch batch dataset}
+CALIB=${CALIB:-${BUCKET:-}/runs/gnn-vm}
+SYNC_MINUTES=${SYNC_MINUTES:-10}
+read -ra steps <<< "$STEPS"
+# step name -> experiment + args. *_it steps (instruct model): with the current prompt the instruct model
+# ignores the step format (2026-11-16); run them explicitly if the prompt changes.
 # precision (fp32 vs bf16) needs > 24 GB: fp32 OOMs even in generation on an L4; run it on a larger GPU.
-steps=(memory balance batch sizes store confidence gnn cv probe)
 declare -A cmd=(
   [memory]="memory --out runs/memory"
   [balance]="balance --out runs/balance --n 70 --dtype $DTYPE"
   [balance_it]="balance --out runs/balance_it --n 70 --dtype $DTYPE --model instruct"
-  [batch]="batch --out runs/batch --steps runs/balance --n 5 --dtype $DTYPE"
+  [batch]="batch --out runs/batch --steps runs/balance --n 3 --batch-sizes 64 96 128 --dtype $DTYPE"
   [precision]="precision --out runs/precision --steps runs/balance --n 10"
   [store]="store --out runs/store --steps runs/balance --keys runs/sizes/sizes.jsonl --caps 4096 --dtype $DTYPE"
   [confidence]="confidence --out runs/confidence --steps runs/balance --dtype $DTYPE"
@@ -26,17 +34,39 @@ declare -A cmd=(
   [cv]="cv --out runs/cv --data runs/sizes/data.pt"
   [probe]="probe --out runs/probe --steps runs/balance"
   [probe_it]="probe --out runs/probe_it --steps runs/balance_it"
+  [dataset]="dataset --out runs/dataset --steps runs/balance --confidence runs/confidence/confidence.jsonl --dtype $DTYPE"
 )
+fetch() {  # the calibration generations (records, steps, generations; no residuals) and confidence numbers
+  [[ "$CALIB" == gs://* ]] || { echo "fetch needs BUCKET or CALIB (got '$CALIB')"; return 2; }
+  mkdir -p runs/balance runs/confidence
+  gcloud storage rsync -r "$CALIB/balance" runs/balance --exclude='^resid/' --quiet
+  gcloud storage cp "$CALIB/confidence/confidence.jsonl" runs/confidence/ --quiet
+}
 push() { if [[ -n "${BUCKET:-}" ]]; then gcloud storage rsync -r runs "$BUCKET/runs/$(hostname -s)" --quiet; fi; }
 marker=runs/.resume
-started=0; first="${1:-memory}"
+mkdir -p runs
+for s in "${steps[@]}"; do  # validate everything before running anything
+  [[ $s == fetch || -n "${cmd[$s]:-}" ]] || { echo "unknown step '$s' in STEPS"; rm -f "$marker"; exit 2; }
+done
+first="${1:-${steps[0]}}"
+[[ " ${steps[*]} " == *" $first "* ]] || { echo "first step '$first' not in STEPS (${steps[*]})"; rm -f "$marker"; exit 2; }
+.venv/bin/python -m pip freeze > runs/pip_freeze.txt 2>/dev/null || true
+if command -v nvidia-smi > /dev/null; then
+  nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv,noheader -l 30 >> runs/gpu_util.csv &
+  gpumon=$!; trap 'kill $gpumon 2>/dev/null || true' EXIT
+fi
+started=0
 for s in "${steps[@]}"; do
   [[ "$s" == "$first" ]] && started=1; [[ $started == 1 ]] || continue
   [[ " ${SKIP:-} " == *" $s "* ]] && { echo "=== skip $s"; continue; }
-  echo "=== $s ($(date))"; mkdir -p runs
-  printf 'STEP=%q\nBUCKET=%q\nSKIP=%q\nDTYPE=%q\n' "$s" "${BUCKET:-}" "${SKIP:-}" "$DTYPE" > "$marker"
-  (while sleep $(( ${SYNC_MINUTES:-10} * 60 )); do push || true; done) & syncer=$!
-  set +e; .venv/bin/python -m gnn_interp.experiments ${cmd[$s]} 2>&1 | tee "runs/$s.log"; rc=${PIPESTATUS[0]}; set -e
+  echo "=== $s ($(date))"
+  printf 'STEP=%q\nSTEPS=%q\nBUCKET=%q\nSKIP=%q\nDTYPE=%q\nCALIB=%q\nSYNC_MINUTES=%q\n' \
+    "$s" "$STEPS" "${BUCKET:-}" "${SKIP:-}" "$DTYPE" "$CALIB" "$SYNC_MINUTES" > "$marker"
+  (while sleep $(( SYNC_MINUTES * 60 )); do push || true; done) & syncer=$!
+  set +e
+  if [[ $s == fetch ]]; then fetch 2>&1 | tee -a "runs/$s.log"; rc=${PIPESTATUS[0]}
+  else .venv/bin/python -m gnn_interp.experiments ${cmd[$s]} 2>&1 | tee -a "runs/$s.log"; rc=${PIPESTATUS[0]}; fi
+  set -e
   kill $syncer 2>/dev/null || true
   push || true
   if (( rc != 0 )); then

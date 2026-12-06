@@ -11,26 +11,29 @@ circuit-tracer's; edge thresholds are fractions of the edge score among the kept
 depend on the node threshold, which is what lets ``sparsify`` store a small file that re-prunes exactly.
 
 Storage (``storage=``):
-    "full"    -- circuit-tracer ``Graph.to_pt`` (dense N x N float32; ~50-200 MB per graph) plus ``prune``
+    "compact" -- (default) ``save_compact``: the sparse ``sparsify`` dict (~28 MB at cap 4096, measured);
+                 ``reprune`` gives exact masks for any node threshold in [min_node_threshold, node_threshold]
+                 and any edge threshold <= edge_threshold.
+    "full"    -- circuit-tracer ``Graph.to_pt`` (dense N x N float32; ~200 MB per graph) plus ``prune``
                  masks at ``node_threshold``/``edge_threshold`` in ``masks/``.
-    "compact" -- ``save_compact``: the sparse ``sparsify`` dict (~0.3-2.5 MB estimated); ``reprune``
-                 gives exact masks for any node threshold in [min_node_threshold, node_threshold] and
-                 any edge threshold <= edge_threshold.
 """
 from __future__ import annotations
 
 import io
-import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
 import torch
 
-from .problems import Problem, StepGrade, grade_steps
+from . import jsonl
+from .problems import Problem, StepGrade, grade_steps, is_restatement
 
 ATTRIBUTION_KW = dict(
-    max_n_logits=5,          # fixed top-5 logit nodes (count must not leak confidence)
-    desired_logit_prob=1.0,  # never stop early on cumulative probability
+    max_n_logits=5,          # always exactly 5 logit nodes: a variable count leaks the model's confidence
+    desired_logit_prob=2.0,  # unreachable, so the cumulative-probability cutoff never fires. 1.0 is reached when a
+                             # bf16 top-1 probability rounds to 1.0, which left confident steps with one logit node.
     max_feature_nodes=4096,  # as CRV; the main cost lever
     batch_size=64,
     offload=None,
@@ -38,6 +41,9 @@ ATTRIBUTION_KW = dict(
 )
 # Re-prunable range stored by "compact": node thresholds in [min_node_threshold, node_threshold], edge <= edge_threshold.
 SPARSE_RANGE = dict(node_threshold=0.95, edge_threshold=0.99, min_node_threshold=0.5)
+# Graph anchors per step: "final" = the line's last digit token (``pos``); "min" = its least-confident token
+# (``pos_min``, from ``gemma.add_anchors``).
+ANCHORS = ("final", "min")
 
 
 class Masks(NamedTuple):
@@ -46,10 +52,17 @@ class Masks(NamedTuple):
 
 
 def build_graph(model, tokens: torch.Tensor, pos: int, **kw):
-    """Attribution graph for the step ending at ``pos`` (input ``tokens[:pos]``, which starts with BOS)."""
+    """Attribution graph for the step ending at ``pos`` (input ``tokens[:pos]``, which starts with BOS).
+
+    Raises ``RuntimeError`` unless the graph has exactly ``max_n_logits`` logit nodes.
+    """
     from circuit_tracer import attribute
 
-    return attribute(tokens[:pos], model, **{**ATTRIBUTION_KW, **kw})
+    kw = {**ATTRIBUTION_KW, **kw}
+    graph = attribute(tokens[:pos], model, **kw)
+    if len(graph.logit_targets) != kw["max_n_logits"]:
+        raise RuntimeError(f"expected {kw['max_n_logits']} logit nodes, got {len(graph.logit_targets)}")
+    return graph
 
 
 # --------------------------------------------------------------------------------------------
@@ -215,23 +228,38 @@ def label_record(record: dict, problem: Problem, tokenizer) -> list[StepGrade]:
     return grade_steps(problem.expression, lines, complete=record.get("complete", "\n\n" in completion))
 
 
-def _done(manifest: Path) -> set[tuple[str, int]]:
-    if not manifest.exists():
-        return set()
-    with open(manifest) as f:
-        rows = [json.loads(line) for line in f if line.strip()]
-    return {(r["problem_id"], r["step_idx"]) for r in rows}
+def step_kind(grade: StepGrade, step: dict) -> str:
+    """"compute", or for a step that computes nothing (``problems.is_restatement``): "restatement" (the first
+    line restates the problem) or "repeat" (the model repeats its previous line)."""
+    if not is_restatement(step["line"], step.get("prev_line", "")):
+        return "compute"
+    return "restatement" if grade.step_idx == 0 else "repeat"
 
 
-def build_dataset(model, records, problems: dict[str, Problem], out_dir: str | Path, storage: str = "full",
-                  node_threshold: float = 0.8, edge_threshold: float = 0.98, **attr_kw) -> Path:
-    """Build, prune and save a graph for every labeled step; append one manifest row per step.
+def anchor_positions(step: dict, anchors=ANCHORS) -> dict[str, int]:
+    """Token position of each requested anchor; "min" needs ``gemma.add_anchors`` on the record first."""
+    if set(anchors) - set(ANCHORS):
+        raise ValueError(f"unknown anchors {set(anchors) - set(ANCHORS)}; expected some of {ANCHORS}")
+    if "min" in anchors and "pos_min" not in step:
+        raise KeyError("anchor 'min' needs pos_min: run gemma.add_anchors on the record first")
+    return {a: step["pos"] if a == "final" else step["pos_min"] for a in anchors}
 
-    ``records`` are ``gemma.run_problems`` records (dicts or paths to them). Resumable: steps already in
-    ``out_dir/manifest.jsonl`` are skipped. Row: ``graph_path, mask_path, problem_id, step_idx, label,
-    storage, anchor_ok`` with paths relative to ``out_dir`` (``mask_path`` is None for "compact", which
-    is re-pruned at load time); ``anchor_ok`` says the rank-1 logit is ``tokens[pos]``, as greedy
-    decoding implies.
+
+def build_dataset(model, records, problems: dict[str, Problem], out_dir: str | Path, anchors=("final",),
+                  storage: str = "compact", node_threshold: float = 0.8, edge_threshold: float = 0.98,
+                  **attr_kw) -> Path:
+    """Build and save a graph for every labelled step at each anchor; one manifest row per (step, anchor).
+
+    ``records`` are ``gemma.run_problems`` records (dicts or paths). Anchors at the same position share one
+    graph file (``graphs/{pid}_s{step}_p{pos}.pt``). Steps that compute nothing are built too, as a control,
+    with ``kind`` "restatement" or "repeat" (``step_kind``). Resumable: (step, anchor) rows already in
+    ``out_dir/manifest.jsonl`` are skipped. Scoring and saving run in a background thread while the GPU
+    attributes the next graph.
+
+    Row: ``graph_path, mask_path`` (None for "compact": re-pruned at load), ``problem_id, step_idx, anchor,
+    pos, label, kind, storage``, ``anchor_ok`` (the rank-1 logit is ``tokens[pos]``, as greedy decoding
+    implies), ``n_logits, top1_prob, n_active`` (active features before the cap), ``replacement_score,
+    completeness_score``, ``seconds`` (attribution) and ``save_seconds``. Paths are relative to ``out_dir``.
     """
     if storage not in ("full", "compact"):
         raise ValueError(f"storage must be 'full' or 'compact', got {storage!r}")
@@ -240,30 +268,52 @@ def build_dataset(model, records, problems: dict[str, Problem], out_dir: str | P
     if storage == "full":
         (out_dir / "masks").mkdir(exist_ok=True)
     manifest = out_dir / "manifest.jsonl"
-    done = _done(manifest)
-    for rec in records:
-        rec = torch.load(rec, weights_only=False) if isinstance(rec, (str, Path)) else rec
-        pid, tokens = rec["problem_id"], rec["tokens"]
-        for grade, step in zip(label_record(rec, problems[pid], model.tokenizer), rec["steps"]):
-            if grade.label is None or (pid, grade.step_idx) in done:
-                continue
-            name = f"{pid}_s{grade.step_idx}"
-            graph = build_graph(model, tokens, step["pos"], **attr_kw)
-            graph_path = f"graphs/{name}.pt"
-            if storage == "full":
-                mask_path = f"masks/{name}.pt"
-                graph.to_pt(out_dir / graph_path)
-                torch.save(prune(graph, node_threshold, edge_threshold)._asdict(), out_dir / mask_path)
-            else:  # masks live inside the compact file
-                mask_path = None
-                r = SPARSE_RANGE  # widen the range to cover the requested thresholds
-                save_compact(graph, out_dir / graph_path, node_threshold=max(r["node_threshold"], node_threshold),
-                             edge_threshold=max(r["edge_threshold"], edge_threshold),
-                             min_node_threshold=min(r["min_node_threshold"], node_threshold))
-            row = {"graph_path": graph_path, "mask_path": mask_path, "problem_id": pid,
-                   "step_idx": grade.step_idx, "label": grade.label, "storage": storage,
-                   "anchor_ok": int(graph.logit_token_ids[0]) == int(tokens[step["pos"]])}
-            with open(manifest, "a") as f:
-                f.write(json.dumps(row) + "\n")
-            del graph
+    done = {(r["problem_id"], r["step_idx"], r.get("anchor", "final")) for r in jsonl.read(manifest)}
+
+    def save(graph, rows):  # worker thread: CPU-side scoring and saving
+        from circuit_tracer.graph import compute_graph_scores
+
+        t = time.perf_counter()
+        rep, comp = compute_graph_scores(graph)
+        if storage == "full":
+            graph.to_pt(out_dir / rows[0]["graph_path"])
+            torch.save(prune(graph, node_threshold, edge_threshold)._asdict(), out_dir / rows[0]["mask_path"])
+        else:
+            r = SPARSE_RANGE  # widen the stored range to cover the requested thresholds
+            save_compact(graph, out_dir / rows[0]["graph_path"],
+                         node_threshold=max(r["node_threshold"], node_threshold),
+                         edge_threshold=max(r["edge_threshold"], edge_threshold),
+                         min_node_threshold=min(r["min_node_threshold"], node_threshold))
+        stats = {"replacement_score": rep, "completeness_score": comp, "save_seconds": time.perf_counter() - t}
+        jsonl.append(manifest, *({**row, **stats} for row in rows))
+
+    with ThreadPoolExecutor(1) as pool:
+        pending = None
+        for rec in records:
+            rec = torch.load(rec, weights_only=False) if isinstance(rec, (str, Path)) else rec
+            pid, tokens = rec["problem_id"], rec["tokens"]
+            for grade, step in zip(label_record(rec, problems[pid], model.tokenizer), rec["steps"]):
+                if grade.label is None:
+                    continue
+                by_pos = {}
+                for anchor, pos in anchor_positions(step, anchors).items():
+                    if (pid, grade.step_idx, anchor) not in done:
+                        by_pos.setdefault(pos, []).append(anchor)
+                for pos, names in by_pos.items():
+                    t = time.perf_counter()
+                    graph = build_graph(model, tokens, pos, **attr_kw)
+                    name = f"{pid}_s{grade.step_idx}_p{pos}"
+                    row = {"graph_path": f"graphs/{name}.pt",
+                           "mask_path": f"masks/{name}.pt" if storage == "full" else None,
+                           "problem_id": pid, "step_idx": grade.step_idx, "pos": pos, "label": grade.label,
+                           "kind": step_kind(grade, step), "storage": storage,
+                           "anchor_ok": int(graph.logit_token_ids[0]) == int(tokens[pos]),
+                           "n_logits": len(graph.logit_targets), "top1_prob": float(graph.logit_probabilities[0]),
+                           "n_active": len(graph.active_features), "seconds": time.perf_counter() - t}
+                    if pending is not None:
+                        pending.result()  # at most one graph waits: bounds memory and surfaces errors
+                    pending = pool.submit(save, graph, [{**row, "anchor": a} for a in names])
+                    del graph
+        if pending is not None:
+            pending.result()
     return manifest
