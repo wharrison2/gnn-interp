@@ -38,6 +38,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from torch_geometric.data import Data
 
 from . import baselines, gemma, graph_data, jsonl
 from .experiments import LEVELS
@@ -105,6 +106,18 @@ def token_classes(cache: Path) -> torch.Tensor:
     return table
 
 
+def _plain(d: Data) -> tuple[dict, dict]:
+    """``d``'s fields as (numpy arrays, other values), for worker processes. Tensors would cross as one
+    shared-memory file descriptor each, and ~900 graphs exceed the open-file limit; arrays are pickled."""
+    items = d.to_dict().items()
+    return {k: v.numpy() for k, v in items if torch.is_tensor(v)}, {k: v for k, v in items if not torch.is_tensor(v)}
+
+
+def _crv_features_plain(fields: tuple[dict, dict]) -> np.ndarray:
+    arrays, other = fields
+    return baselines.crv_features(Data(**{k: torch.from_numpy(v) for k, v in arrays.items()}, **other))
+
+
 def crv_matrix(data, cache: Path | None = None, processes: int = 1) -> np.ndarray:
     """``baselines.crv_features`` per row (logit statistics in the last 2 columns), in ``processes`` worker
     processes and cached: its network statistics take ~16 s per graph at the default pruning."""
@@ -117,7 +130,7 @@ def crv_matrix(data, cache: Path | None = None, processes: int = 1) -> np.ndarra
         from concurrent.futures import ProcessPoolExecutor
 
         with ProcessPoolExecutor(processes, mp_context=mp.get_context("spawn")) as ex:
-            X = np.stack(list(ex.map(baselines.crv_features, data, chunksize=4)))
+            X = np.stack(list(ex.map(_crv_features_plain, map(_plain, data), chunksize=4)))
     else:
         X = np.stack([baselines.crv_features(d) for d in data])
     if cache is not None:

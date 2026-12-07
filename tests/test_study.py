@@ -35,6 +35,14 @@ def make_study(n_problems: int = 30, steps: int = 3, seed: int = 0) -> study.Stu
 
 
 @pytest.mark.slow
+def test_crv_matrix_workers_get_no_tensors():
+    """Tensors sent to worker processes use one open file each, so ~900 graphs failed on the VM."""
+    data = make_study(n_problems=3, steps=2).data
+    assert not any(torch.is_tensor(v) for part in study._plain(data[0]) for v in part.values())
+    np.testing.assert_allclose(study.crv_matrix(data, processes=2), study.crv_matrix(data), equal_nan=True)
+
+
+@pytest.mark.slow
 def test_run_study_end_to_end_and_resume(tmp_path, fetch):
     sd = make_study()
     cfg = TrainConfig(max_epochs=3, patience=2)
