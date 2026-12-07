@@ -83,6 +83,19 @@ def test_prune_with_circuit_tracer():
     assert (d.node_type == TOKEN).sum() == N_POS  # prune_graph always keeps tokens and logits
 
 
+def test_decoder_fetcher_detaches_parameters(dataset, fetch):
+    """Real decoder rows are slices of trainable parameters, which the PCA's numpy call refuses."""
+    scale = torch.nn.Parameter(torch.ones(()))
+
+    class Transcoders:
+        def _get_decoder_vectors(self, layer, ids):
+            return fetch(layer, ids) * scale
+
+    real = gd.decoder_fetcher(Transcoders())
+    assert not real(0, torch.tensor([1, 2])).requires_grad
+    gd.DecoderPCA(n_components=3).fit(dataset, real).apply(dataset[:2], real)
+
+
 def test_decoder_pca_fit_apply(dataset, fetch):
     pca = gd.DecoderPCA(n_components=3).fit(dataset, fetch)
     assert pca.components.shape == (3, 16) and pca.mean.shape == (16,)

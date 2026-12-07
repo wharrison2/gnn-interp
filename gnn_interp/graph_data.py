@@ -162,8 +162,9 @@ def _make_data(gi, n, n_feat, n_layers, feats, acts, influence, input_tokens, lo
 # --------------------------------------------------------------------------------------------
 
 def decoder_fetcher(transcoders):
-    """Return ``fetch(layer, feat_ids) -> (k, d_model)`` decoder rows from a ``TranscoderSet``."""
-    return lambda layer, ids: transcoders._get_decoder_vectors(int(layer), ids).float().cpu()
+    """Return ``fetch(layer, feat_ids) -> (k, d_model)`` decoder rows from a ``TranscoderSet`` (detached: the
+    rows are slices of trainable parameters)."""
+    return lambda layer, ids: transcoders._get_decoder_vectors(int(layer), ids).detach().float().cpu()
 
 
 def _fetch_unit(fetch, keys: np.ndarray) -> dict[tuple[int, int], torch.Tensor]:
