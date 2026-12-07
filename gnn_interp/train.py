@@ -140,6 +140,7 @@ def grouped_cv(y, groups, fit_predict: FitPredict, n_folds: int = 5, seeds=range
         oof[seed] = np.full(len(y), np.nan)
         cv = StratifiedGroupKFold(n_folds, shuffle=True, random_state=seed)
         for fold, (tr, te) in enumerate(cv.split(np.zeros(len(y)), y, groups)):
+            assert not set(groups[tr]) & set(groups[te]), "a problem is in both train and test"
             if (seed, fold) in saved and saved[(seed, fold)]["te"] == te.tolist():
                 p = np.asarray(saved[(seed, fold)]["p"])
             else:

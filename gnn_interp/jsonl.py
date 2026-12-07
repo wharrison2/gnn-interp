@@ -29,6 +29,13 @@ def append(path: Path, *rows: dict):
         f.write("".join(json.dumps(r) + "\n" for r in rows))
 
 
+def save_text(path: Path, text: str):
+    """Write ``text`` to a temporary file, then rename it over ``path`` (an interruption keeps the old file)."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def save_atomic(obj, path: Path):
     """``torch.save`` to a temporary file, then rename over ``path``."""
     import torch

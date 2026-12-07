@@ -19,7 +19,7 @@ from torch_geometric.utils import dropout_edge
 from .graph_data import N_TYPES
 
 CONVS = ("graphconv", "gine", "nnconv", "sgc", "deepsets")
-READOUTS = ("anchor", "mean", "max", "all")
+READOUTS = ("anchor", "mean", "max", "all", "pool")
 EDGE_DIM = 2  # [w, layer gap] for gine / nnconv
 
 
@@ -59,7 +59,8 @@ class GraphClassifier(nn.Module):
     """Encoder -> ``n_conv`` layers -> readout -> LayerNorm -> linear head.
 
     Each layer: conv -> LayerNorm -> ReLU -> dropout (``sgc``: conv only). ``readout`` is the
-    top-1 logit node ("anchor"), mean, max, or the concatenation of all three ("all").
+    top-1 logit node ("anchor"), mean, max, the concatenation of all three ("all"), or of mean and max
+    ("pool", for graphs without logit nodes: ``graph_data.ablate(d, "drop_logits")``).
     """
 
     def __init__(self, type_dims: list[int], conv: str = "graphconv", hidden: int = 32, n_conv: int = 2,
@@ -74,7 +75,7 @@ class GraphClassifier(nn.Module):
         self.post = nn.ModuleList(
             nn.Identity() if conv == "sgc" else
             nn.Sequential(nn.LayerNorm(hidden), nn.ReLU(), nn.Dropout(dropout)) for _ in range(n_conv))
-        out = hidden * (3 if readout == "all" else 1)
+        out = hidden * {"all": 3, "pool": 2}.get(readout, 1)
         self.head = nn.Sequential(nn.LayerNorm(out), nn.Linear(out, 1))
 
     def _conv(self, conv, h, ei, w, data):
@@ -98,5 +99,5 @@ class GraphClassifier(nn.Module):
         pooled = {"anchor": lambda: h[data.anchor_index],
                   "mean": lambda: global_mean_pool(h, batch),
                   "max": lambda: global_max_pool(h, batch)}
-        names = ("anchor", "mean", "max") if self.readout == "all" else (self.readout,)
+        names = {"all": ("anchor", "mean", "max"), "pool": ("mean", "max")}.get(self.readout, (self.readout,))
         return self.head(torch.cat([pooled[k]() for k in names], -1)).squeeze(-1)

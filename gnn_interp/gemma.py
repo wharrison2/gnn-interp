@@ -47,10 +47,11 @@ def is_chat(model) -> bool:
 
 
 def load_transcoders(device: str = "cpu"):
-    """Load only the transcoder set (lazy decoders), e.g. to fetch decoder vectors on CPU."""
+    """Load only the transcoder set, with encoders and decoders read from disk on demand (~4 GB less RAM than
+    loading the encoders), e.g. to fetch decoder vectors on CPU."""
     from circuit_tracer.utils.hf_utils import load_transcoder_from_hub
 
-    return load_transcoder_from_hub(TRANSCODER_SET, device=torch.device(device))[0]
+    return load_transcoder_from_hub(TRANSCODER_SET, device=torch.device(device), lazy_encoder=True)[0]
 
 
 @torch.no_grad()

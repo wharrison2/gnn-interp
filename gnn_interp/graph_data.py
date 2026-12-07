@@ -12,6 +12,7 @@ Token identity is never a feature; the operands reach the GNN only through the g
 """
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 
 import numpy as np
@@ -217,17 +218,25 @@ class DecoderPCA:
         return self
 
     def apply(self, data_list, fetch) -> list[Data]:
-        """Return copies of ``data_list`` with PCA columns of feature nodes filled in."""
+        """Return copies of ``data_list`` with PCA columns of feature nodes filled in (only ``x`` is copied)."""
         vecs = _fetch_unit(fetch, _unique_keys(data_list))
         proj = {key: (v - self.mean) @ self.components.T for key, v in vecs.items()}
         out = []
         for d in data_list:
-            d = d.clone()
+            d = _with_x(d)
             rows = (d.node_type == FEATURE).nonzero().squeeze(1)
             if len(rows):
                 d.x[rows, 2: 2 + self.k] = torch.stack([proj[tuple(k)] for k in d.feat_key.tolist()])
             out.append(d)
         return out
+
+
+def _with_x(d: Data) -> Data:
+    """Shallow copy of ``d`` with its own copy of ``x``: edges and other tensors are shared, not duplicated
+    (a pruned graph's edges are ~8 MB, so ``clone`` per fold would copy gigabytes)."""
+    out = copy.copy(d)
+    out.x = d.x.clone()
+    return out
 
 
 def random_unit_evr(n: int, d: int, k: int, seed: int = 0) -> np.ndarray:
@@ -259,9 +268,10 @@ class FeatureNormalizer:
         return self
 
     def apply(self, data_list) -> list[Data]:
+        """Return copies of ``data_list`` with the continuous columns z-scored (only ``x`` is copied)."""
         out = []
         for d in data_list:
-            d = d.clone()
+            d = _with_x(d)
             for typ, (cols, mu, sd) in self.stats.items():
                 m = d.node_type == typ
                 d.x[m.nonzero(), torch.tensor(cols)] = (d.x[m][:, cols] - mu) / sd
@@ -269,23 +279,27 @@ class FeatureNormalizer:
         return out
 
 
-ABLATIONS = ("shuffle_edges", "binarize", "drop_errors", "bidirectional")
+ABLATIONS = ("shuffle_edges", "binarize", "drop_errors", "drop_logits", "bidirectional")
 
 
 def ablate(data: Data, mode: str, seed: int = 0) -> Data:
-    """Structural ablation of one graph (see ``ABLATIONS``)."""
-    d = data.clone()
+    """Structural ablation of one graph (see ``ABLATIONS``); a shallow copy whose changed tensors are new.
+
+    ``drop_logits`` removes the logit nodes and their edges, i.e. the model's confidence in the written token;
+    the anchor then points at node 0, so use a readout without it (``GraphClassifier(readout="pool")``).
+    """
+    d = copy.copy(data)
     if mode == "shuffle_edges":  # keep sources and weights, randomise targets
         g = torch.Generator().manual_seed(seed)
         d.edge_index = torch.stack([d.edge_index[0], torch.randint(d.num_nodes, (d.num_edges,), generator=g)])
     elif mode == "binarize":
         d.edge_weight = d.edge_weight.sign()
-    elif mode == "drop_errors":
-        keep = d.node_type != ERROR
+    elif mode in ("drop_errors", "drop_logits"):
+        keep = d.node_type != (ERROR if mode == "drop_errors" else LOGIT)
         d.edge_index, d.edge_weight = subgraph(keep, d.edge_index, d.edge_weight,
                                                relabel_nodes=True, num_nodes=d.num_nodes)
         new_id = keep.long().cumsum(0) - 1
-        d.anchor_index = new_id[d.anchor_index]
+        d.anchor_index = new_id[d.anchor_index] if mode == "drop_errors" else torch.zeros_like(d.anchor_index)
         for key in ("x", "node_type", "layer_idx", "pos_idx"):
             d[key] = d[key][keep]
     elif mode == "bidirectional":

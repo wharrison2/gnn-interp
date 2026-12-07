@@ -42,14 +42,21 @@ def test_difficulty_features_ignore_answer():
     assert np.array_equal(g, difficulty_features("= 99 + 5", "12 + 30 + 5"), equal_nan=True)
 
 
+def test_parsers_read_thousands_separators_and_compare_exactly():
+    assert arithmetic_check("= 619,108", "619,000 + 108") == 1.0  # read as the grader reads it
+    assert arithmetic_check("= 1000002", "1000000 + 1") == 0.0  # off by one on a large number is wrong
+    assert text_features("= 1,234 + 5")[:2].tolist() == [1234, 5]
+    assert difficulty_features("= 1,234 + 5", "1,000 + 234 + 5")[:3].tolist() == [1000, 234, 5]
+
+
 def test_matrix_fit_predict_drops_all_nan_columns():
     """scikit-learn >= 1.9 gradient boosting raises on a column with no values (e.g. the carry flag)."""
     from sklearn.ensemble import HistGradientBoostingClassifier
 
-    from gnn_interp.baselines import _matrix_fit_predict
+    from gnn_interp.baselines import matrix_fit_predict
 
     rng = np.random.default_rng(0)
     X = np.c_[rng.normal(size=40), np.full(40, np.nan)]
-    fp = _matrix_fit_predict(X, (X[:, 0] > 0).astype(int), lambda s: HistGradientBoostingClassifier(random_state=s))
+    fp = matrix_fit_predict(X, (X[:, 0] > 0).astype(int), lambda s: HistGradientBoostingClassifier(random_state=s))
     p = fp(np.arange(30), np.arange(30, 40), 0)
     assert p.shape == (10,) and np.isfinite(p).all()

@@ -30,7 +30,7 @@ def _labels(data_list) -> np.ndarray:
     return np.array([d.y.item() for d in data_list]).astype(int)
 
 
-def _matrix_fit_predict(X: np.ndarray, y: np.ndarray, make_model) -> FitPredict:
+def matrix_fit_predict(X: np.ndarray, y: np.ndarray, make_model) -> FitPredict:
     """FitPredict over precomputed rows ``X``: fit ``make_model(seed)`` on train rows, return P(y=1).
 
     Columns with no value (all NaN) in the train rows are dropped: they carry no information, and
@@ -60,13 +60,26 @@ def _gbc(seed: int):
                          GradientBoostingClassifier(random_state=seed))
 
 
-_MODELS = {"hgb": _gbm, "gbc": _gbc}
+def _rf(seed: int):
+    """Random forest: the best classifier on CRV's arithmetic features (their Table 18); NaNs median-imputed."""
+    from sklearn.ensemble import RandomForestClassifier
+
+    return make_pipeline(SimpleImputer(strategy="median", keep_empty_features=True),
+                         RandomForestClassifier(500, class_weight="balanced", n_jobs=-1, random_state=seed))
+
+
+def _imputed_logreg(seed: int):
+    return make_pipeline(SimpleImputer(strategy="median", keep_empty_features=True), StandardScaler(),
+                         LogisticRegression(class_weight="balanced", max_iter=2000, random_state=seed))
+
+
+_MODELS = {"hgb": _gbm, "gbc": _gbc, "rf": _rf, "lr": _imputed_logreg}
 
 
 def logreg_on_columns(data_list, columns) -> FitPredict:
     """Logistic regression on ``columns(d) -> sequence of floats`` computed per graph."""
     X = np.array([np.asarray(columns(d), dtype=float) for d in data_list])
-    return _matrix_fit_predict(X, _labels(data_list), _logreg)
+    return matrix_fit_predict(X, _labels(data_list), _logreg)
 
 
 # --------------------------------------------------------------------------------------------
@@ -109,18 +122,24 @@ def _eval(expr: str) -> float:
         return np.nan
 
 
+def _clean(text: str) -> str:
+    """Thousands separators removed (``619,108`` -> ``619108``, as the grader reads them) and ``−`` as ``-``."""
+    return re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text).replace("−", "-")
+
+
 def arithmetic_check(line: str, prev_line: str = "") -> float:
     """1 if the step's last equality holds, 0 if not, NaN if it cannot be parsed.
 
     The equality is the expression just before the last ``=`` (in ``prev_line`` + ``line``, so a
     chained step ``"= 42 + 5"`` is checked against the previous line) vs. the expression after it.
+    Compared exactly (up to 1e-9), so an off-by-one on a large number counts as wrong.
     """
-    parts = (prev_line + "\n" + line).split("=")
+    parts = _clean(prev_line + "\n" + line).split("=")
     if len(parts) < 2:
         return np.nan
     lhs, rhs = parts[-2:]
     a, b = _eval(_TRAIL.search(lhs.strip()).group()), _eval(_LEAD.search(rhs.strip()).group())
-    return np.nan if np.isnan(a) or np.isnan(b) else float(np.isclose(a, b))
+    return np.nan if np.isnan(a) or np.isnan(b) else float(abs(a - b) <= 1e-9)
 
 
 def _numbers(text: str, k: int) -> list[float]:
@@ -133,6 +152,7 @@ def text_features(line: str, prev_line: str = "", k: int = 4) -> np.ndarray:
     """Numbers-only features INCLUDING the answer: the first ``k`` numbers of the step and of the
     previous step, and the digit length of the last number in the step. Excludes ``arithmetic_check``
     (if labels come from checking the arithmetic, it would be the label itself)."""
+    line, prev_line = _clean(line), _clean(prev_line)
     last = _NUM.findall(line)
     return np.array(_numbers(line, k) + _numbers(prev_line, k) + [len(last[-1].lstrip("-")) if last else np.nan])
 
@@ -159,6 +179,7 @@ def difficulty_features(line: str, prev_line: str = "", step_idx: int = 0, k: in
     lengths, operator counts (+ - * /), carry / borrow flag of the first binary operation, the number
     of operations remaining on the right of the ``=`` (count only, not its numbers), and ``step_idx``.
     """
+    line, prev_line = _clean(line), _clean(prev_line)
     parts = (prev_line + "\n" + line).split("=")
     lhs = _TRAIL.search(parts[-2].strip()).group() if len(parts) > 1 else line
     rhs = _LEAD.search(parts[-1].strip()).group() if len(parts) > 1 else ""
@@ -178,7 +199,7 @@ def operand_baseline(data_list) -> FitPredict:
     """
     X = np.array([difficulty_features(d.line, getattr(d, "prev_line", ""), getattr(d, "step_idx", 0))
                   for d in data_list])
-    return _matrix_fit_predict(X, _labels(data_list), _gbm)
+    return matrix_fit_predict(X, _labels(data_list), _gbm)
 
 
 def operand_answer_baseline(data_list) -> FitPredict:
@@ -188,7 +209,7 @@ def operand_answer_baseline(data_list) -> FitPredict:
     arithmetic correctness. Shows how much of any result is recoverable from the text alone.
     """
     X = np.array([text_features(d.line, getattr(d, "prev_line", "")) for d in data_list])
-    return _matrix_fit_predict(X, _labels(data_list), _gbm)
+    return matrix_fit_predict(X, _labels(data_list), _gbm)
 
 
 def oracle_baseline(data_list) -> FitPredict:
@@ -294,11 +315,16 @@ def crv_baseline(data_list, with_logit_stats: bool = True, n_layers: int = 26, m
     """CRV-style features (matrix built once) + a gradient-boosted classifier.
 
     ``with_logit_stats=False`` drops top-token probability and entropy ("without logit stats").
-    ``model``: ``"hgb"`` (``HistGradientBoostingClassifier``, balanced, native NaN) or ``"gbc"``
-    (the paper's ``GradientBoostingClassifier``, defaults, median-imputed; slower, unweighted).
+    ``model``: ``"hgb"`` (``HistGradientBoostingClassifier``, balanced, native NaN), ``"gbc"`` (the paper's
+    ``GradientBoostingClassifier``, defaults, median-imputed; slower, unweighted), ``"rf"`` (random forest) or
+    ``"lr"`` (logistic regression). ``crv_matrix_fit_predict`` does the same on a precomputed matrix.
     """
-    return _matrix_fit_predict(crv_matrix(data_list, with_logit_stats, n_layers), _labels(data_list),
-                               _MODELS[model])
+    return crv_matrix_fit_predict(crv_matrix(data_list, with_logit_stats, n_layers), _labels(data_list), model)
+
+
+def crv_matrix_fit_predict(X: np.ndarray, y: np.ndarray, model: str = "hgb") -> FitPredict:
+    """``crv_baseline`` on a precomputed ``crv_matrix`` (it is slow on large graphs: build it once)."""
+    return matrix_fit_predict(X, y, _MODELS[model])
 
 
 # --------------------------------------------------------------------------------------------
@@ -333,7 +359,7 @@ def hybrid_baseline(data_list, gnn, with_logit_stats: bool = True, n_layers: int
 
     def fit_predict(train_idx, test_idx, seed):
         Xh = np.column_stack([X, gnn_column(train_idx, test_idx, seed)])
-        return _matrix_fit_predict(Xh, y, _gbm)(train_idx, test_idx, seed)
+        return matrix_fit_predict(Xh, y, _gbm)(train_idx, test_idx, seed)
 
     return fit_predict
 

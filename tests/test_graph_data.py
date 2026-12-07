@@ -148,10 +148,28 @@ def test_ablations(dataset, mode):
         # surviving edges are exactly those between non-error nodes
         keep = d.node_type[d.edge_index[0]].ne(ERROR) & d.node_type[d.edge_index[1]].ne(ERROR)
         assert a.num_edges == keep.sum()
+    elif mode == "drop_logits":
+        n_logit = (d.node_type == LOGIT).sum().item()
+        assert n_logit > 0 and (a.node_type != LOGIT).all() and a.num_nodes == d.num_nodes - n_logit
+        keep = d.node_type[d.edge_index[0]].ne(LOGIT) & d.node_type[d.edge_index[1]].ne(LOGIT)
+        assert a.num_edges == keep.sum() and a.anchor_index.tolist() == [0]
     else:
         assert a.num_edges == 2 * d.num_edges
         assert torch.equal(a.edge_index[:, d.num_edges:], d.edge_index.flip(0))
         assert torch.equal(a.edge_weight[d.num_edges:], d.edge_weight)
+
+
+def test_pca_normalizer_and_ablations_leave_the_input_untouched(dataset, fetch):
+    """They copy only what they change (shared edges: no per-fold copy of every graph)."""
+    d = dataset[0]
+    x, ei, w = d.x.clone(), d.edge_index.clone(), d.edge_weight.clone()
+    p = gd.DecoderPCA(N_PCA).fit(dataset[:4], fetch).apply([d], fetch)[0]
+    n = gd.FeatureNormalizer().fit(dataset[:4]).apply([d])[0]
+    for mode in ABLATIONS:
+        gd.ablate(d, mode)
+    assert torch.equal(d.x, x) and torch.equal(d.edge_index, ei) and torch.equal(d.edge_weight, w)
+    assert p.edge_index is d.edge_index and n.edge_index is d.edge_index  # shared, not copied
+    assert not torch.equal(p.x, d.x) and not torch.equal(n.x, d.x)
 
 
 def test_ablate_unknown_mode(dataset):

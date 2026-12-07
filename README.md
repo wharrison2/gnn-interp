@@ -17,6 +17,8 @@ Predict whether an arithmetic step written by Gemma 2 2B is correct, from its at
   batch size, fp32 vs bf16, attribution time and graph size/quality, GNN epoch time, CV dry run, residual probe),
   and `dataset` (graphs at both anchors for problems selected from a calibration run); `python -m
   gnn_interp.experiments --help`.
+- `study`: the main comparison: GNNs vs confidence, probe, text and CRV baselines, ablations and a
+  medium+hard -> xhard transfer test, all on the same problem-grouped folds; `python -m gnn_interp.study --help`.
 - `jsonl`, `analysis`: interruption-safe jsonl files; text-only error analysis and trivial baselines.
 
 ## Install
