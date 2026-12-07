@@ -58,11 +58,18 @@ def _val_score(model, val, cfg: TrainConfig, pos_weight: torch.Tensor) -> float:
     return -F.binary_cross_entropy_with_logits(z, y, pos_weight=pos_weight).item()
 
 
+def _to_device(data_list, device: str) -> list:
+    """Shallow copies on ``device`` (the originals stay where they are)."""
+    return [copy.copy(d).to(device) for d in data_list]
+
+
 def fit_gnn(model, train, val, cfg: TrainConfig = TrainConfig()):
     """Train with class-weighted BCE and AdamW; early-stop on ``val`` and restore the best weights.
 
-    Sets ``model.epochs_run`` (epochs trained before stopping).
+    ``train`` and ``val`` are copied to the device once: batching them on the CPU and copying every batch
+    every epoch took about half the time on an L4. Sets ``model.epochs_run`` (epochs trained before stopping).
     """
+    train, val = _to_device(train, cfg.device), _to_device(val, cfg.device)
     y = _labels(train)
     pos_weight = (len(y) - y.sum()) / y.sum().clamp_min(1)  # n_neg / n_pos (positive = incorrect)
     loss_fn = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight.to(cfg.device))

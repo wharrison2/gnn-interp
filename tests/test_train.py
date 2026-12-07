@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from gnn_interp.models import GraphClassifier
-from gnn_interp.train import (TrainConfig, fit_gnn, gnn_fit_predict, grouped_cv, holdout_split,
+from gnn_interp.train import (TrainConfig, _to_device, fit_gnn, gnn_fit_predict, grouped_cv, holdout_split,
                               predict, summarize)
 
 CFG = TrainConfig(max_epochs=40, patience=40, batch_size=16, lr=3e-3)
@@ -25,6 +25,13 @@ def test_predict_range_and_eval_mode(dataset, model_kwargs):
     p = predict(m, dataset, batch_size=7)
     assert p.shape == (len(dataset),) and ((p > 0) & (p < 1)).all() and not m.training
     assert np.allclose(p, predict(m, dataset, batch_size=64), atol=1e-5)  # deterministic in eval
+
+
+def test_to_device_copies_leave_originals(dataset):
+    """fit_gnn moves copies to the GPU; the shared originals (all folds, all methods) must stay put."""
+    moved = _to_device(dataset[:3], "meta")
+    assert all(d.x.device.type == d.edge_index.device.type == "meta" for d in moved)
+    assert all(d.x.device.type == d.edge_index.device.type == "cpu" for d in dataset[:3])
 
 
 @pytest.mark.slow
