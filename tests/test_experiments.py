@@ -170,6 +170,8 @@ def test_select_problems_tops_up_short_levels():
     assert len(sel["easy"]) == 6 and "e0" in sel["easy"]  # only 1 wrong problem: topped up with 5 correct
     assert len(sel["medium"]) == 6 and sum(p in {f"m{i}" for i in range(5)} for p in sel["medium"]) == 3
     assert sel == experiments.select_problems(rows, 6, 3)
+    every = experiments.select_problems(rows, None, levels=["medium"])  # every medium problem with a label
+    assert list(every) == ["medium"] and every["medium"] == sorted(f"m{i}" for i in range(10))
 
 
 @pytest.mark.needs_circuit_tracer
@@ -213,6 +215,13 @@ def test_build_graph_dataset_end_to_end(tmp_path, monkeypatch):
     data = graph_data.load_dataset(out / "manifest.jsonl", out / "records", TOKEN_CLASSES, 4, anchor="min")
     n_compute = sum(r["anchor"] == "min" and r["kind"] == "compute" for r in jsonl.read(out / "manifest.jsonl"))
     assert len(data) == n_compute > 0 and all(d.anchor == "min" for d in data)
+
+    # full-run settings: every problem of one level, final anchor only (residuals still at both anchors)
+    full = tmp_path / "full"
+    s = experiments.build_graph_dataset(model, calib, full, None, anchors=("final",), levels=["medium"])
+    assert json.loads((full / "selection.json").read_text()) == {"medium": ["m0", "m1", "m2"]}
+    assert s["rows"] == s["graphs"] == 6 and set(s["rows_by_anchor_kind_label"]) == {"final/compute/0", "final/compute/1"}
+    assert len(torch.load(full / "resid" / "m0.pt")["keys"]) == 4
 
 
 def test_probe_baseline_finds_signal(tmp_path):

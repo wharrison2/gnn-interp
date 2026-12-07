@@ -733,35 +733,40 @@ def line_probs(model, steps_dir: Path, out_path: Path) -> list[dict]:
     return _read_jsonl(out_path)
 
 
-def select_problems(rows: list[dict], n_per_level: int = 6, n_wrong: int = 3, seed: int = 0) -> dict[str, list[str]]:
-    """Per level: ``n_wrong`` problems with an incorrect labelled step, and the rest of ``n_per_level`` with only
-    correct ones, sampled with ``seed`` (each level on its own random stream). A level short of wrong problems
-    is topped up with correct ones. ``rows``: ``class_balance`` steps."""
+def select_problems(rows: list[dict], n_per_level: int | None = 6, n_wrong: int = 3, seed: int = 0,
+                    levels=None) -> dict[str, list[str]]:
+    """Per level (all, or those in ``levels``): ``n_wrong`` problems with an incorrect labelled step, and the rest
+    of ``n_per_level`` with only correct ones, sampled with ``seed`` (each level on its own random stream). A level
+    short of wrong problems is topped up with correct ones. ``n_per_level=None`` keeps every problem with a
+    labelled step. ``rows``: ``class_balance`` steps."""
     labels, level = {}, {}
     for r in rows:
         if r.get("label") is not None:
             labels.setdefault(r["problem_id"], []).append(r["label"])
             level[r["problem_id"]] = r["level"]
     out = {}
-    for lv in [lv for lv in LEVELS if lv in level.values()]:
+    for lv in [lv for lv in LEVELS if lv in level.values() and (levels is None or lv in levels)]:
         rng = random.Random(f"{seed}-{lv}")
         pids = sorted(p for p in labels if level[p] == lv)
+        if n_per_level is None:
+            out[lv] = pids
+            continue
         wrong, right = [p for p in pids if any(labels[p])], [p for p in pids if not any(labels[p])]
         picked = rng.sample(wrong, min(n_wrong, len(wrong)))
         out[lv] = sorted(picked + rng.sample(right, min(n_per_level - len(picked), len(right))))
     return out
 
 
-def build_graph_dataset(model, steps_dir: Path, out_dir: Path, n_per_level: int = 6, n_wrong: int = 3,
+def build_graph_dataset(model, steps_dir: Path, out_dir: Path, n_per_level: int | None = 6, n_wrong: int = 3,
                         seed: int = 0, anchors=attribution.ANCHORS, max_feature_nodes: int = 4096,
-                        batch_size: int = 64, confidence: Path | None = None) -> dict:
-    """Graphs at both anchors for problems selected from a ``class_balance`` run, reusing its generations.
+                        batch_size: int = 64, confidence: Path | None = None, levels=None) -> dict:
+    """Graphs at the given anchors for problems selected from a ``class_balance`` run, reusing its generations.
 
-    1. ``line_probs`` for every calibration problem (``line_probs.jsonl``, for the anchor pilot).
-    2. ``select_problems`` (``selection.json``).
+    1. ``line_probs`` for every problem of the run (``line_probs.jsonl``, for the anchor pilot).
+    2. ``select_problems`` (``selection.json``; ``n_per_level=None``: every problem of ``levels``).
     3. Per selected problem: its record with both anchors (``gemma.add_anchors``) in ``records/``, and the
-       residual stream at each anchor's last input position in ``resid/`` (``{"keys": [(step_idx, anchor,
-       pos)], "resid"}``, for the probe baseline).
+       residual stream at both anchors' last input positions in ``resid/`` (``{"keys": [(step_idx, anchor,
+       pos)], "resid"}``, for the probe baseline; both anchors whatever ``anchors`` is, as they are cheap).
     4. ``attribution.build_dataset`` (compact; ``manifest.jsonl``, ``graphs/``).
 
     One model load; resumable at every stage. ``confidence`` (the calibration ``confidence.jsonl``) adds a
@@ -770,7 +775,7 @@ def build_graph_dataset(model, steps_dir: Path, out_dir: Path, n_per_level: int 
     out_dir.mkdir(parents=True, exist_ok=True)
     lp = line_probs(model, steps_dir, out_dir / "line_probs.jsonl")
     calib = _read_jsonl(steps_dir / "steps.jsonl")
-    selection = select_problems(calib, n_per_level, n_wrong, seed)
+    selection = select_problems(calib, n_per_level, n_wrong, seed, levels)
     (out_dir / "selection.json").write_text(json.dumps(selection, indent=2))
     gens = {g["problem_id"]: g for g in _read_jsonl(steps_dir / "generations.jsonl")}
     rec_dir, resid_dir = out_dir / "records", out_dir / "resid"
@@ -783,7 +788,7 @@ def build_graph_dataset(model, steps_dir: Path, out_dir: Path, n_per_level: int 
             rec = torch.load(steps_dir / "records" / f"{pid}.pt", weights_only=False)
             gemma.add_anchors(rec, model.tokenizer, gemma.token_probs(model, rec["tokens"]))
             keys = [(i, a, p) for i, s in enumerate(rec["steps"])
-                    for a, p in attribution.anchor_positions(s, anchors).items()]
+                    for a, p in attribution.anchor_positions(s, attribution.ANCHORS).items()]
             resid = gemma.residual_stream(model, rec["tokens"], [p - 1 for *_, p in keys])
             torch.save({"keys": keys, "resid": resid}, resid_dir / f"{pid}.pt")
             jsonl.save_atomic(rec, path)  # written last: marks the problem done
@@ -859,7 +864,7 @@ def main(argv=None):
                              "cv", "probe", "dataset"])
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--n", type=int, default=100, help="balance: problems per level; sizes: steps to attribute")
-    ap.add_argument("--levels", nargs="+", default=list(LEVELS))
+    ap.add_argument("--levels", nargs="+", default=list(LEVELS), help="balance: levels to generate; dataset: to use")
     ap.add_argument("--steps", type=Path, help="batch/precision/sizes/probe/dataset: the balance output directory")
     ap.add_argument("--data", type=Path, help="gnn/cv: data.pt written by sizes")
     ap.add_argument("--keys", type=Path, help="store: jsonl of steps to attribute (e.g. sizes.jsonl)")
@@ -869,6 +874,8 @@ def main(argv=None):
                     help="sizes: max_feature_nodes to compare; store/dataset: the first is used")
     ap.add_argument("--per-level", type=int, default=6, help="dataset: problems per level")
     ap.add_argument("--wrong", type=int, default=3, help="dataset: of those, problems with an incorrect step")
+    ap.add_argument("--all-problems", action="store_true",
+                    help="dataset: every problem with a labelled step (ignores --per-level / --wrong)")
     ap.add_argument("--anchors", nargs="+", default=list(attribution.ANCHORS), help="dataset: graph anchors")
     ap.add_argument("--confidence", type=Path, help="dataset: calibration confidence.jsonl (checks probabilities)")
     ap.add_argument("--batch-size", type=int, default=64, help="attribution batch size (256 OOMs on an L4 in bf16)")
@@ -888,8 +895,9 @@ def main(argv=None):
     elif a.experiment in ("balance", "batch", "sizes", "store", "confidence", "dataset"):
         model = gemma.load_model("cuda" if _cuda() else None, DTYPES[a.dtype], gemma.MODELS[a.model])
         if a.experiment == "dataset":
-            result = build_graph_dataset(model, a.steps, a.out, a.per_level, a.wrong, anchors=a.anchors,
-                                         max_feature_nodes=a.caps[0], batch_size=a.batch_size, confidence=a.confidence)
+            result = build_graph_dataset(model, a.steps, a.out, None if a.all_problems else a.per_level, a.wrong,
+                                         anchors=a.anchors, max_feature_nodes=a.caps[0], batch_size=a.batch_size,
+                                         confidence=a.confidence, levels=a.levels)
         elif a.experiment == "balance":
             result = class_balance(model, a.out, a.n, a.levels)
         elif a.experiment == "batch":

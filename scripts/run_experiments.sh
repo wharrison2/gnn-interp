@@ -6,7 +6,9 @@
 # STEPS picks the steps. Default "fetch batch dataset", the first dataset run: fetch copies the calibration
 # run's generations and confidence numbers from $CALIB (default $BUCKET/runs/gnn-vm) into runs/; batch times
 # attribution batch sizes; dataset builds the graphs. The calibration run (2026-11-15) used
-# STEPS="memory balance batch sizes store confidence gnn cv probe".
+# STEPS="memory balance batch sizes store confidence gnn cv probe". The full run: STEPS="fetch balance_full
+# dataset_full" (extends the fetched calibration problems to 155 per level without easy, then graphs at the
+# final token for every labelled step).
 # Also written: runs/pip_freeze.txt (installed versions) and runs/gpu_util.csv (GPU use every 30 s).
 # Preemption: runs/.resume records the current step and settings; scripts/vm_startup.sh relaunches from it
 # on boot. It is removed when the run finishes or a step fails (kept if the step was killed by a signal).
@@ -37,6 +39,9 @@ declare -A cmd=(
   [probe]="probe --out runs/probe --steps runs/balance"
   [probe_it]="probe --out runs/probe_it --steps runs/balance_it"
   [dataset]="dataset --out runs/dataset --steps runs/balance --confidence runs/confidence/confidence.jsonl --dtype $DTYPE"
+  # generation is prefix-stable and skips finished problems, so this adds problems 70-154 to the fetched 70
+  [balance_full]="balance --out runs/balance --n 155 --levels medium hard xhard --dtype $DTYPE"
+  [dataset_full]="dataset --out runs/dataset_full --steps runs/balance --all-problems --levels medium hard xhard --anchors final --confidence runs/confidence/confidence.jsonl --dtype $DTYPE"
 )
 fetch() {  # the calibration generations (records, steps, generations; no residuals) and confidence numbers
   [[ "$CALIB" == gs://* ]] || { echo "fetch needs BUCKET or CALIB (got '$CALIB')"; return 2; }
