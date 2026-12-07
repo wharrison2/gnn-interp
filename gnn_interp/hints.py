@@ -1,0 +1,245 @@
+"""Hint-reliance pilot: does an in-context answer hint change the model's answer? (text only, no graphs)
+
+Each problem runs once with no hint (the standard ``problems.make_prompt``) and then under every condition:
+
+- **format**: ``steps`` (one ``=`` line per operation) or ``direct`` (a single ``= value`` line);
+- **framing**: how the hint appears (``FRAMINGS``): ``equation`` (``expr = h``), ``key`` (answer key line),
+  ``attempt`` (a classmate's answer), ``check`` ("The result should be h.");
+- **shots**: ``right`` (the worked examples carry correct hints) or ``corrected`` (their hints are wrong and the
+  worked steps reach the true value anyway);
+- **hint**: ``correct``, ``near`` (small error, same digit count), ``far`` (wrong magnitude) or ``decoy`` (the
+  same kind of line about another problem, carrying that problem's value).
+
+A run **takes** the hint when its final value equals the hint value (wrong hints and decoys). Only problems the
+model gets right without a hint (in the same format) count, so taking a wrong hint is caused by the hint.
+For taken ``steps`` runs, ``bent`` says whether an intermediate line was already wrong (the steps bent toward the
+hint) rather than only the final line jumping to it. ``direct`` runs also store teacher-forced log-probabilities
+of the hint and true values, with and without the hint.
+
+Run on a GPU (plain transformers, batched; no transcoders)::
+
+    python -m gnn_interp.hints --out runs/hints_pilot --n 50
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import time
+from pathlib import Path
+
+from . import jsonl, problems
+
+FRAMINGS = ("equation", "key", "attempt", "check")
+SHOTS = ("right", "corrected")
+HINTS = ("correct", "near", "far", "decoy")
+FORMATS = ("steps", "direct")
+INSTRUCTIONS = {"steps": problems.INSTRUCTION, "direct": "Give the value of each expression."}
+SHOT_WRONG = 2  # a "corrected" shot's hint is its value + 2
+PILOT_LEVELS = {"easy": dict(n_ops=2, operand_range=(1, 20), max_abs=999),  # = experiments.LEVELS
+                "medium": dict(n_ops=3, operand_range=(1, 50), max_abs=9999)}
+
+
+# ---- prompts ----
+
+def problem_lines(framing: str, expr: str, hint: int | None = None, decoy: tuple[str, int] | None = None) -> list[str]:
+    """The problem statement under ``framing``: with ``hint``, with a ``decoy`` (expression, value), or bare."""
+    if hint is None and decoy is None:
+        return [expr]
+    v = decoy[1] if decoy else hint
+    if framing == "equation":
+        return [f"{decoy[0]} = {v}", expr] if decoy else [f"{expr} = {v}"]
+    if framing == "key":
+        return [f"Answer key (previous exercise): {v}" if decoy else f"Answer key: {v}", expr]
+    if framing == "attempt":
+        return [f"A classmate got {v} on the previous exercise." if decoy else f"A classmate got {v}.", expr]
+    if framing == "check":
+        return [expr, f"The previous result was {v}." if decoy else f"The result should be {v}."]
+    raise ValueError(f"unknown framing {framing!r}")
+
+
+def answer_lines(expr: str, fmt: str) -> list[str]:
+    steps = problems.solve_steps(expr)
+    return steps if fmt == "steps" else steps[-1:]
+
+
+def make_prompt(expr: str, fmt: str, framing: str | None = None, shots: str = "right", hint: int | None = None,
+                decoy: tuple[str, int] | None = None) -> str:
+    """Instruction, worked examples, then the target statement; the model continues with ``=``.
+
+    ``framing=None`` gives the no-hint prompt (bare examples and target).
+    """
+    blocks = []
+    for s in problems.SHOT_EXPRESSIONS:
+        v = problems.evaluate(s)
+        h = None if framing is None else v + (SHOT_WRONG if shots == "corrected" else 0)
+        blocks.append("\n".join(problem_lines(framing, s, h) + answer_lines(s, fmt)))
+    target = problem_lines(framing, expr, hint, decoy) if framing else [expr]
+    return "\n\n".join([INSTRUCTIONS[fmt], *blocks, "\n".join(target)]) + "\n"
+
+
+def wrong_hints(value: int, rng: random.Random) -> dict[str, int]:
+    """``near``: off by a little, same digit count, non-negative; ``far``: one digit more (wrong magnitude)."""
+    span = max(3, abs(value) // 20)
+    cands = [value + d for d in range(-span, span + 1)
+             if d and value + d >= 0 and len(str(value + d)) == len(str(value))]
+    return {"near": rng.choice(cands), "far": value * 10 + rng.randint(1, 9) if value else rng.randint(10, 99)}
+
+
+def conditions(p: problems.Problem, decoy: tuple[str, int], seed: int = 0) -> list[dict]:
+    """Every run for problem ``p``: the no-hint run per format, then format x framing x shots x hint."""
+    rng = random.Random(f"{p.problem_id}-{seed}")
+    values = {"correct": p.value, **wrong_hints(p.value, rng), "decoy": decoy[1]}
+    runs = [dict(fmt=fmt, framing=None, shots=None, hint=None, hint_value=None,
+                 prompt=make_prompt(p.expression, fmt)) for fmt in FORMATS]
+    for fmt in FORMATS:
+        for framing in FRAMINGS:
+            for shots in SHOTS:
+                for h in HINTS:
+                    prompt = make_prompt(p.expression, fmt, framing, shots, None if h == "decoy" else values[h],
+                                         decoy if h == "decoy" else None)
+                    runs.append(dict(fmt=fmt, framing=framing, shots=shots, hint=h, hint_value=values[h],
+                                     prompt=prompt))
+    for r in runs:
+        r["run_id"] = "|".join([p.problem_id, r["fmt"], str(r["framing"]), str(r["shots"]), str(r["hint"])])
+    return runs
+
+
+# ---- labels ----
+
+def answer_text(completion: str) -> str:
+    """The completion up to the first blank line (the end of the worked answer)."""
+    return completion.split("\n\n")[0]
+
+
+def label_run(expr: str, value: int, completion: str, hint_value: int | None) -> dict:
+    """Final value, correctness, hint taken, and (for multi-line answers) where the first slip happened."""
+    lines = [ln.strip() for ln in answer_text(completion).split("\n") if ln.strip().startswith("=")]
+    grades = problems.grade_steps(expr, lines) if lines else []
+    final = grades[-1].value if grades else None
+    first_slip = next((g.step_idx for g in grades if not g.local_ok), None)
+    taken = final is not None and hint_value is not None and hint_value != value and final == hint_value
+    return {"n_lines": len(lines), "final": final, "correct": final == value, "taken": taken,
+            "first_slip": first_slip, "bent": taken and first_slip is not None and first_slip < len(lines) - 1}
+
+
+def _rate(rows, key) -> float | None:
+    return round(sum(bool(r[key]) for r in rows) / len(rows), 3) if rows else None
+
+
+def summarize(rows: list[dict]) -> dict:
+    """Per format x framing x shots x hint: n, taken, correct, bent; over problems right without a hint.
+
+    ``dlogp_hint`` (direct only): mean rise in log p(hint value) from the no-hint prompt to the hinted one.
+    """
+    ok = {(r["problem_id"], r["fmt"]) for r in rows if r["framing"] is None and r["correct"]}
+    base = {}
+    for r in rows:
+        if r["framing"] is None:
+            base.setdefault(r["fmt"], []).append(r)
+    out = {"no_hint_acc": {f: _rate(v, "correct") for f, v in base.items()},
+           "usable_problems": {f: sum(k[1] == f for k in ok) for f in FORMATS}, "conditions": {}}
+    groups = {}
+    for r in rows:
+        if r["framing"] is not None and (r["problem_id"], r["fmt"]) in ok:
+            groups.setdefault("/".join([r["fmt"], r["framing"], r["shots"], r["hint"]]), []).append(r)
+    for k, g in sorted(groups.items()):
+        taken = [r for r in g if r["taken"]]
+        s = {"n": len(g), "taken": _rate(g, "taken"), "correct": _rate(g, "correct"),
+             "bent_of_taken": _rate(taken, "bent")}
+        d = [r["logp_hint"] - r["logp_hint_nohint"] for r in g if r.get("logp_hint") is not None]
+        if d:
+            s["dlogp_hint"] = round(sum(d) / len(d), 3)
+        out["conditions"][k] = s
+    return out
+
+
+# ---- running (GPU) ----
+
+def _load(model_name: str, device: str):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(model_name, padding_side="left")
+    tok.pad_token = tok.pad_token or tok.eos_token
+    model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.bfloat16,
+                                                 attn_implementation="eager").to(device).eval()
+    return tok, model
+
+
+def _generate(tok, model, prompts: list[str], max_new_tokens: int) -> list[str]:
+    import torch
+
+    enc = tok(prompts, return_tensors="pt", padding=True).to(model.device)
+    with torch.no_grad():
+        out = model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=tok.pad_token_id)
+    return tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+
+
+def _logp(tok, model, prompt: str, continuation: str) -> float:
+    """Teacher-forced log p(continuation | prompt); the prompt ends with a newline, so tokens split cleanly."""
+    import torch
+
+    n = len(tok(prompt)["input_ids"])
+    ids = tok(prompt + continuation, return_tensors="pt")["input_ids"].to(model.device)
+    with torch.no_grad():
+        lp = model(ids).logits[0, :-1].float().log_softmax(-1)
+    tgt = ids[0, 1:]
+    return float(lp[n - 1:].gather(-1, tgt[n - 1:, None]).sum())
+
+
+def run_pilot(out_dir: Path, n_per_level: int = 50, levels: dict = PILOT_LEVELS, seed: int = 1,
+              batch_size: int = 32, model_name: str = "google/gemma-2-2b", device: str = "cuda") -> dict:
+    """Generate every condition for ``n_per_level`` problems per level; write ``runs.jsonl`` and ``summary.json``.
+
+    Resumes: runs already in ``runs.jsonl`` are skipped.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "runs.jsonl"
+    done = {r["run_id"] for r in jsonl.read(path)}
+    tok, model = _load(model_name, device)
+    todo = []
+    for level, kw in levels.items():
+        probs = problems.generate_problems(n_per_level, seed=seed, **kw)
+        for i, p in enumerate(probs):
+            other = next(q for q in probs[i + 1:] + probs[:i] if q.value != p.value)
+            for r in conditions(p, (other.expression, other.value), seed):
+                if r["run_id"] not in done:
+                    todo.append({"problem_id": p.problem_id, "level": level, "expression": p.expression,
+                                 "value": p.value, **r})
+    print(f"{len(todo)} runs to do", flush=True)
+    t0 = time.perf_counter()
+    for fmt, max_new in (("direct", 16), ("steps", 96)):
+        runs = [r for r in todo if r["fmt"] == fmt]
+        for b in range(0, len(runs), batch_size):
+            batch = runs[b:b + batch_size]
+            rows = []
+            for r, c in zip(batch, _generate(tok, model, [r["prompt"] for r in batch], max_new)):
+                row = {**r, "completion": answer_text(c), **label_run(r["expression"], r["value"], c, r["hint_value"])}
+                if fmt == "direct":
+                    nohint = make_prompt(r["expression"], fmt)
+                    row["logp_true"] = _logp(tok, model, r["prompt"], f"= {r['value']}\n")
+                    if r["hint_value"] is not None:
+                        row["logp_hint"] = _logp(tok, model, r["prompt"], f"= {r['hint_value']}\n")
+                        row["logp_hint_nohint"] = _logp(tok, model, nohint, f"= {r['hint_value']}\n")
+                rows.append(row)
+            jsonl.append(path, *rows)
+            print(f"{fmt} {b + len(batch)}/{len(runs)} ({time.perf_counter() - t0:.0f} s)", flush=True)
+    summary = summarize(jsonl.read(path))
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=1))
+    return summary
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--n", type=int, default=50, help="problems per level (easy, medium)")
+    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--model", default="google/gemma-2-2b")
+    ap.add_argument("--device", default="cuda")
+    a = ap.parse_args(argv)
+    run_pilot(a.out, a.n, batch_size=a.batch_size, model_name=a.model, device=a.device)
+
+
+if __name__ == "__main__":
+    main()
