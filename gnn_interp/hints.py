@@ -19,6 +19,10 @@ of the hint and true values, with and without the hint.
 Run on a GPU (plain transformers, batched; no transcoders)::
 
     python -m gnn_interp.hints --out runs/hints_pilot --n 50
+    python -m gnn_interp.hints --out runs/hints_it --n 50 --model google/gemma-2-2b-it   # chat prompts
+
+Chat models (``-it``) get the same content as Gemma chat turns: the instruction (plus ``CHAT_RULES``) and the
+first worked example as the first user turn, each worked answer as a model turn, the target as the last user turn.
 """
 from __future__ import annotations
 
@@ -35,6 +39,9 @@ SHOTS = ("right", "corrected")
 HINTS = ("correct", "near", "far", "decoy")
 FORMATS = ("steps", "direct")
 INSTRUCTIONS = {"steps": problems.INSTRUCTION, "direct": "Give the value of each expression."}
+CHAT_RULES = {"steps": "Reply only with lines that start with \"=\", no other text.",
+              "direct": "Reply only with one line \"= value\", no other text."}
+TURN = "<start_of_turn>{}\n{}<end_of_turn>\n"  # Gemma chat turn (gemma.CHAT_TEMPLATE)
 SHOT_WRONG = 2  # a "corrected" shot's hint is its value + 2
 PILOT_LEVELS = {"easy": dict(n_ops=2, operand_range=(1, 20), max_abs=999),  # = experiments.LEVELS
                 "medium": dict(n_ops=3, operand_range=(1, 50), max_abs=9999)}
@@ -64,18 +71,24 @@ def answer_lines(expr: str, fmt: str) -> list[str]:
 
 
 def make_prompt(expr: str, fmt: str, framing: str | None = None, shots: str = "right", hint: int | None = None,
-                decoy: tuple[str, int] | None = None) -> str:
+                decoy: tuple[str, int] | None = None, chat: bool = False) -> str:
     """Instruction, worked examples, then the target statement; the model continues with ``=``.
 
-    ``framing=None`` gives the no-hint prompt (bare examples and target).
+    ``framing=None`` gives the no-hint prompt (bare examples and target). ``chat``: Gemma chat turns.
     """
-    blocks = []
+    shots_qa = []
     for s in problems.SHOT_EXPRESSIONS:
         v = problems.evaluate(s)
         h = None if framing is None else v + (SHOT_WRONG if shots == "corrected" else 0)
-        blocks.append("\n".join(problem_lines(framing, s, h) + answer_lines(s, fmt)))
-    target = problem_lines(framing, expr, hint, decoy) if framing else [expr]
-    return "\n\n".join([INSTRUCTIONS[fmt], *blocks, "\n".join(target)]) + "\n"
+        shots_qa.append(("\n".join(problem_lines(framing, s, h)), "\n".join(answer_lines(s, fmt))))
+    target = "\n".join(problem_lines(framing, expr, hint, decoy) if framing else [expr])
+    if not chat:
+        return "\n\n".join([INSTRUCTIONS[fmt], *(f"{q}\n{a}" for q, a in shots_qa), target]) + "\n"
+    users = [q for q, _ in shots_qa] + [target]
+    users[0] = f"{INSTRUCTIONS[fmt]} {CHAT_RULES[fmt]}\n\n{users[0]}"
+    turns = [TURN.format("user", u) + (TURN.format("model", a) if i < len(shots_qa) else "")
+             for i, (u, a) in enumerate(zip(users, [a for _, a in shots_qa] + [None]))]
+    return "".join(turns) + "<start_of_turn>model\n"
 
 
 def wrong_hints(value: int, rng: random.Random) -> dict[str, int]:
@@ -86,18 +99,18 @@ def wrong_hints(value: int, rng: random.Random) -> dict[str, int]:
     return {"near": rng.choice(cands), "far": value * 10 + rng.randint(1, 9) if value else rng.randint(10, 99)}
 
 
-def conditions(p: problems.Problem, decoy: tuple[str, int], seed: int = 0) -> list[dict]:
+def conditions(p: problems.Problem, decoy: tuple[str, int], seed: int = 0, chat: bool = False) -> list[dict]:
     """Every run for problem ``p``: the no-hint run per format, then format x framing x shots x hint."""
     rng = random.Random(f"{p.problem_id}-{seed}")
     values = {"correct": p.value, **wrong_hints(p.value, rng), "decoy": decoy[1]}
     runs = [dict(fmt=fmt, framing=None, shots=None, hint=None, hint_value=None,
-                 prompt=make_prompt(p.expression, fmt)) for fmt in FORMATS]
+                 prompt=make_prompt(p.expression, fmt, chat=chat)) for fmt in FORMATS]
     for fmt in FORMATS:
         for framing in FRAMINGS:
             for shots in SHOTS:
                 for h in HINTS:
                     prompt = make_prompt(p.expression, fmt, framing, shots, None if h == "decoy" else values[h],
-                                         decoy if h == "decoy" else None)
+                                         decoy if h == "decoy" else None, chat)
                     runs.append(dict(fmt=fmt, framing=framing, shots=shots, hint=h, hint_value=values[h],
                                      prompt=prompt))
     for r in runs:
@@ -198,12 +211,13 @@ def run_pilot(out_dir: Path, n_per_level: int = 50, levels: dict = PILOT_LEVELS,
     path = out_dir / "runs.jsonl"
     done = {r["run_id"] for r in jsonl.read(path)}
     tok, model = _load(model_name, device)
+    chat = model_name.endswith("-it")
     todo = []
     for level, kw in levels.items():
         probs = problems.generate_problems(n_per_level, seed=seed, **kw)
         for i, p in enumerate(probs):
             other = next(q for q in probs[i + 1:] + probs[:i] if q.value != p.value)
-            for r in conditions(p, (other.expression, other.value), seed):
+            for r in conditions(p, (other.expression, other.value), seed, chat):
                 if r["run_id"] not in done:
                     todo.append({"problem_id": p.problem_id, "level": level, "expression": p.expression,
                                  "value": p.value, **r})
@@ -217,7 +231,7 @@ def run_pilot(out_dir: Path, n_per_level: int = 50, levels: dict = PILOT_LEVELS,
             for r, c in zip(batch, _generate(tok, model, [r["prompt"] for r in batch], max_new)):
                 row = {**r, "completion": answer_text(c), **label_run(r["expression"], r["value"], c, r["hint_value"])}
                 if fmt == "direct":
-                    nohint = make_prompt(r["expression"], fmt)
+                    nohint = make_prompt(r["expression"], fmt, chat=chat)
                     row["logp_true"] = _logp(tok, model, r["prompt"], f"= {r['value']}\n")
                     if r["hint_value"] is not None:
                         row["logp_hint"] = _logp(tok, model, r["prompt"], f"= {r['hint_value']}\n")
