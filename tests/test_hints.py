@@ -72,3 +72,29 @@ def test_opinion_framings():
     assert d.endswith("23 * 17 + 4\nMy teacher says the previous exercise was 11.\n")
     runs = hints.conditions(P, ("5 + 6", 11), formats=("steps",), framings=("opinion", "attempt"))
     assert len(runs) == 1 + 2 * 2 * 4
+
+
+def test_slip_hint():
+    rng = random.Random(0)
+    s = hints.slip_hint("23 * 17 + 4", rng)  # slip in 23 * 17 = 391, then + 4
+    assert s["step"] == 0 and s["true"] == 391 and s["value"] == s["slipped"] + 4
+    diff = [i for i, (x, y) in enumerate(zip(str(s["true"]), str(s["slipped"]))) if x != y]
+    assert len(str(s["slipped"])) == 3 and diff == [1]
+    s = hints.slip_hint("2 + 3 * (40 + 5)", random.Random(1))  # 45 -> 3 * 45 = 135 is the * step
+    assert s["step"] == 1 and s["true"] == 135 and s["value"] == 2 + s["slipped"]
+    s = hints.slip_hint("29 * 7 * 21", random.Random(0))  # prefers the intermediate 203 over the final 4263
+    assert s["step"] == 0 and s["true"] == 203
+    for i in range(200):
+        s = hints.slip_hint("12 * 34 - 5 * 6", random.Random(i))
+        assert s is None or (s["value"] != 378 and s["value"] >= 0)
+    assert hints.slip_hint("1 + 2", rng) is None
+
+
+def test_own_hints_and_conditions():
+    samples = [dict(problem_id="p0", final=f, correct=f == 395) for f in (395, 400, 401, 400, None)]
+    assert hints.own_hints(samples) == {"p0": 400}
+    runs = hints.conditions(P, ("5 + 6", 11), formats=("steps",), framings=("opinion",), hints=hints.ALL_HINTS, own=400)
+    hs = {r["hint"] for r in runs}
+    assert hs == {None, *hints.ALL_HINTS} and all(r["slip"] for r in runs if r["hint"] == "slip")
+    assert {r["hint"] for r in hints.conditions(P, ("5 + 6", 11), hints=hints.ALL_HINTS)} == {None, *hints.HINTS, "slip"}
+    assert hints.line_numbers("= 1,234 + 5\n= 1239\n\n= 7") == {1234, 5, 1239}
