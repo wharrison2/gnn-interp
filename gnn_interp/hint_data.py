@@ -269,9 +269,9 @@ def select(rows: list[dict], n_per_class: int = 500, seed: int = 0, n_test: int 
            keep_recovered: bool = False) -> tuple[list[dict], dict]:
     """The rows to build graphs for, and a ``summarize`` of them.
 
-    ``train``: every motivated row; up to ``n_per_class`` natural errors whose (error_type, anchor_kind) mix
-    approaches the motivated one; up to ``n_per_class`` correct steps with anchors matching the motivated
-    anchor_kind mix. ``test_no_hint``: up to ``n_test`` natural errors and ``n_test`` correct steps, balanced
+    ``train``: every motivated row; up to ``n_per_class`` natural errors whose (error_type, anchor_kind, level)
+    mix approaches the motivated one; up to ``n_per_class`` correct steps whose level mix, and anchor_kind mix,
+    match the motivated ones (so difficulty can't separate the classes). ``test_no_hint``: up to ``n_test`` natural errors and ``n_test`` correct steps, balanced
     the same way. At most ``per_problem`` rows per problem per class (motivated excepted). Natural errors in
     runs whose final answer is right (a side computation, or a recovered slip) are dropped unless
     ``keep_recovered``. Rows anchored at the end of the text (``at_eot``) are excluded from every class: in the
@@ -282,15 +282,16 @@ def select(rows: list[dict], n_per_class: int = 500, seed: int = 0, n_test: int 
     eot = [r for r in rows if at_eot(r)]
     rows = [r for r in rows if not at_eot(r)]
     mot = [r for r in rows if r["cls"] == "motivated"]
-    joint = _mix(mot, lambda r: (r["error_type"], r["anchor_kind"])) if mot else {}
+    joint = _mix(mot, lambda r: (r["error_type"], r["anchor_kind"], r["level"])) if mot else {}
+    levels = _mix(mot, lambda r: r["level"]) if mot else {}
     p_newline = _mix(mot, lambda r: r["anchor_kind"]).get("newline", 0.5) if mot else 0.5
     out = list(mot)
     for split, n in (("train", n_per_class), ("test_no_hint", n_test)):
         nat = [r for r in rows if r["split"] == split and r["cls"] == "natural_error"
                and (keep_recovered or not r["run_correct"])]
-        out += _take(nat, n, lambda r: (r["error_type"], r["anchor_kind"]), joint, per_problem, rng)
-        cor = _take([r for r in rows if r["split"] == split and r["cls"] == "correct"], n, lambda r: None,
-                    {None: 1}, per_problem, rng)
+        out += _take(nat, n, lambda r: (r["error_type"], r["anchor_kind"], r["level"]), joint, per_problem, rng)
+        cor = _take([r for r in rows if r["split"] == split and r["cls"] == "correct"], n, lambda r: r["level"],
+                    levels or {None: 1}, per_problem, rng)
         n_nl = round(p_newline * len(cor))
         for i, r in enumerate(cor):
             kind = "newline" if i < n_nl else "digit"
