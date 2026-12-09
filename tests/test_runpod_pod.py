@@ -1,5 +1,6 @@
 """scripts/runpod/pod.py: .env parsing, GPU picking, pod body, ssh target, secrets script, CLI (no network)."""
 import base64
+import os
 import importlib.util
 import json
 import pathlib
@@ -94,7 +95,8 @@ def _run_secrets(tmp_path, script):
     subprocess.run(["bash", "-s"], input=script, text=True, check=True, capture_output=True)
     return subprocess.run(["bash", "-c", f"set -a; . {tmp_path}/.pod.env; printf '%s|%s|%s|%s' \"$HF_TOKEN\" "
                            "\"${BUCKET:-}\" \"$RUN_NAME\" \"${NO_BUCKET:-}\""],
-                          capture_output=True, text=True, check=True).stdout
+                          capture_output=True, text=True, check=True,
+                          env={"PATH": os.environ["PATH"]}).stdout  # the pod's own NO_BUCKET etc. must not leak in
 
 
 def test_secrets_script_roundtrip(tmp_path):
