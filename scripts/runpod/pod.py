@@ -235,6 +235,31 @@ def ssh_run(target, key, remote, stdin=None, capture=False, check=True):
     return r
 
 
+def run_setup(target, key, sha, timeout_s=3600, poll_s=20):
+    """Run setup_pod.sh detached (an ssh drop can't kill it), then poll for its exit code; tolerate ssh blips."""
+    ssh_run(target, key, "rm -f /root/.setup_exit; setsid nohup bash -c "
+                         f"'bash /root/setup_pod.sh {sha} < /dev/null > /root/setup.log 2>&1; "
+                         "echo $? > /root/.setup_exit' > /dev/null 2>&1 &")
+    t0, seen = time.time(), 0
+    while time.time() - t0 < timeout_s:
+        time.sleep(poll_s)
+        r = ssh_run(target, key, "cat /root/.setup_exit 2>/dev/null; echo ---; cat /root/setup.log",
+                    capture=True, check=False)
+        if r.returncode:
+            continue  # ssh blip: the setup keeps running on the pod
+        code, _, rest = r.stdout.partition("---\n")
+        lines = rest.splitlines()
+        for line in lines[seen:]:
+            print(line, file=sys.stderr)
+        seen = max(seen, len(lines))
+        if code.strip():
+            if code.strip() != "0":
+                raise RuntimeError(f"setup_pod.sh failed (exit {code.strip()}); see /root/setup.log on the pod")
+            ssh_run(target, key, f"test -f /root/.setup_done && grep -q {sha} /root/.setup_done")
+            return
+    raise RuntimeError(f"setup_pod.sh still running after {timeout_s} s")
+
+
 def wait_ready(pod_id, key, timeout_s=900):
     t0 = time.time()
     while time.time() - t0 < timeout_s:
@@ -532,9 +557,7 @@ def cmd_launch(a):
         setup = (pathlib.Path(__file__).parent / "setup_pod.sh").read_text()
         # copy, then run: a script fed to `bash -s` can have its rest eaten by any command reading stdin
         ssh_run(target, a.key, "cat > /root/setup_pod.sh", stdin=setup)
-        ssh_run(target, a.key, f"set -o pipefail; bash /root/setup_pod.sh {sha} < /dev/null 2>&1 "
-                               "| tee /root/setup.log")
-        ssh_run(target, a.key, f"test -f /root/.setup_done && grep -q {sha} /root/.setup_done")
+        run_setup(target, a.key, sha)
         job = time.strftime("%Y%m%d-%H%M%S")
         start_job(pod_id, target, a, job)
     except BaseException as e:  # incl. Ctrl-C: never leave a half-set-up pod behind silently
