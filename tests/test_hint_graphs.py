@@ -227,9 +227,12 @@ def test_fvu_and_verdict():
     np.testing.assert_allclose(hint_graphs.fvu([sums]), (sums["err_sq"] / var).numpy())
     s = lambda e, r: {"error_share": e, "replacement_score": r, "completeness_score": 0.9}  # noqa: E731
     base = {"fvu": np.full(3, 0.1), "scores": [s(0.2, 0.7)] * 3}
-    ok = hint_graphs.verdict({"base": base, "instruct": {"fvu": np.full(3, 0.14), "scores": [s(0.23, 0.67)] * 3}})
-    bad = hint_graphs.verdict({"base": base, "instruct": {"fvu": np.full(3, 0.14), "scores": [s(0.3, 0.6)] * 3}})
+    ok = hint_graphs.verdict(base, {"fvu": np.full(3, 0.14), "scores": [s(0.23, 0.67)] * 3})
+    bad = hint_graphs.verdict(base, {"fvu": np.full(3, 0.14), "scores": [s(0.3, 0.6)] * 3})
     assert ok["pass"] and not bad["pass"] and not bad["checks"]["error_share"] and bad["checks"]["fvu"]
+    gap = hint_graphs.gap_closed(bad["deltas"], ok["deltas"])
+    assert gap["error_share"] == pytest.approx(0.7) and gap["fvu_ratio_mean"] == pytest.approx(0.0)
+    assert gap["completeness_score"] is None
 
 
 def test_check_end_to_end(tmp_path, fakes, monkeypatch):
@@ -237,9 +240,11 @@ def test_check_end_to_end(tmp_path, fakes, monkeypatch):
     jsonl.append(steps, *make_rows())
     loaded = []
 
-    def load(which):
-        loaded.append(which)
-        return FakeModel(scale=1.2 if which == "instruct" else 1.0)
+    def load(which, transcoders):
+        loaded.append((which, transcoders))
+        m = FakeModel(scale={"base": 1.0, "gemmascope": 1.2, "instruct_ft": 1.05}[transcoders if which == "instruct"
+                                                                                else "base"])
+        return m
 
     def errors(model, tokens):
         g = torch.Generator().manual_seed(len(tokens))
@@ -250,9 +255,20 @@ def test_check_end_to_end(tmp_path, fakes, monkeypatch):
 
     monkeypatch.setattr(hint_graphs, "transcoder_errors", errors)
     rep = hint_graphs.check(steps, tmp_path / "check", n=4, n_graphs=2, load=load)
-    assert loaded == ["base", "instruct"] and len(fakes.calls) == 4
+    assert loaded == [("base", "gemmascope"), ("instruct", "gemmascope")] and len(fakes.calls) == 4
     assert rep["deltas"]["fvu_ratio_mean"] == pytest.approx(1.44) and rep["checks"]["fvu"]
+    assert list(rep["models"]) == ["base/gemmascope", "instruct/gemmascope"]
+    assert rep["models"]["instruct/gemmascope"]["transcoders"] == "gemmascope" and "gap_closed" not in rep
     assert json.loads((tmp_path / "check" / "check.json").read_text())["pass"] == rep["pass"]
+
+    loaded.clear()
+    rep = hint_graphs.check(steps, tmp_path / "cmp", n=4, n_graphs=2, load=load, compare=True)
+    assert loaded == [("base", "gemmascope"), ("instruct", "gemmascope"), ("instruct", "instruct_ft")]
+    v = rep["verdicts"]
+    assert v["instruct/gemmascope"]["deltas"]["fvu_ratio_mean"] == pytest.approx(1.44)
+    assert v["instruct/instruct_ft"]["deltas"]["fvu_ratio_mean"] == pytest.approx(1.05 ** 2)
+    assert rep["deltas"] == v["instruct/instruct_ft"]["deltas"]  # top level: the last configuration
+    assert rep["gap_closed"]["fvu_ratio_mean"] == pytest.approx(1 - 0.1025 / 0.44)
 
 
 def test_load_model_instruct_uses_base_transcoders(monkeypatch):
@@ -263,6 +279,49 @@ def test_load_model_instruct_uses_base_transcoders(monkeypatch):
     hint_graphs.load_model("instruct", "bfloat16", "cpu")
     assert calls == [("google/gemma-2-2b-it", "mntss/gemma-scope-transcoders",
                       {"device": "cpu", "dtype": torch.bfloat16})]
+
+
+def test_load_model_instruct_ft_uses_the_prepared_set(monkeypatch):
+    circuit_tracer = pytest.importorskip("circuit_tracer")
+    from gnn_interp import transcoders
+
+    calls = []
+    monkeypatch.setattr(transcoders, "load_set", lambda name, device, dtype, **kw: ("set", name, dtype, kw))
+    monkeypatch.setattr(circuit_tracer.ReplacementModel, "from_pretrained_and_transcoders",
+                        lambda name, ts, **kw: calls.append((name, ts, kw)))
+    hint_graphs.load_model("instruct", "bfloat16", "cpu", transcoders="instruct_ft")
+    assert calls == [("google/gemma-2-2b-it", ("set", "instruct_ft", torch.bfloat16, {}),
+                      {"device": "cpu", "dtype": torch.bfloat16})]
+
+
+def test_cli_passes_the_transcoder_set(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(hint_graphs, "load_model", lambda which, dtype, transcoders="gemmascope":
+                        seen.setdefault("load", []).append((which, transcoders)) or "model")
+    monkeypatch.setattr(hint_graphs, "build", lambda model, *a, transcoders: seen.update(build=(model, transcoders)))
+    monkeypatch.setattr(hint_graphs, "check", lambda *a, load, transcoders, compare, **kw:
+                        seen.update(check=(transcoders, compare, load("instruct", transcoders))))
+    hint_graphs.main(["build", "--steps", "s.jsonl", "--out", str(tmp_path), "--transcoders", "instruct_ft"])
+    assert seen["build"] == ("model", "instruct_ft") and seen["load"] == [("instruct", "instruct_ft")]
+    hint_graphs.main(["check", "--steps", "s.jsonl", "--out", str(tmp_path), "--compare-transcoders"])
+    assert seen["check"] == ("gemmascope", True, "model")
+    with pytest.raises(SystemExit):
+        hint_graphs.main(["build", "--steps", "s.jsonl", "--out", str(tmp_path), "--transcoders", "nope"])
+
+
+def test_run_records_and_enforces_its_transcoder_set(run, fakes, tmp_path):
+    assert hint_graphs.run_transcoders(run) == "gemmascope"
+    assert json.loads((run / "summary.json").read_text())["transcoders"] == "gemmascope"
+    assert all(r["transcoders"] == "gemmascope" for r in jsonl.read(run / "manifest.jsonl"))
+    with pytest.raises(ValueError, match="gemmascope"):
+        hint_graphs.build(FakeModel(), tmp_path / "steps.jsonl", run, sync_every=0, transcoders="instruct_ft")
+    (run / "run.json").unlink()  # runs made before run.json: gemmascope
+    with pytest.raises(ValueError):
+        hint_graphs.build(FakeModel(), tmp_path / "steps.jsonl", run, sync_every=0, transcoders="instruct_ft")
+    out = tmp_path / "ft"
+    hint_graphs.build(FakeModel(), tmp_path / "steps.jsonl", out, sync_every=0, limit=2, transcoders="instruct_ft")
+    assert hint_graphs.run_transcoders(out) == "instruct_ft"
+    assert json.loads((out / "summary.json").read_text())["transcoders"] == "instruct_ft"
 
 
 # ---- export ----

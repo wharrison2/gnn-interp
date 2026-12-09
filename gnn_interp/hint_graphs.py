@@ -1,8 +1,14 @@
-"""Attribution graphs for hint-driven motivated reasoning on ``gemma-2-2b-it``, with the base-model transcoders.
+"""Attribution graphs for hint-driven motivated reasoning on ``gemma-2-2b-it``, with a named transcoder set.
 
     python -m gnn_interp.hint_graphs check  --steps steps.jsonl --out runs/hint_check [--n 50 --n-graphs 10]
+                                            [--transcoders instruct_ft | --compare-transcoders]
     python -m gnn_interp.hint_graphs build  --steps steps.jsonl --out runs/hint_graphs [--batch-size 64]
+                                            [--transcoders instruct_ft]
     python -m gnn_interp.hint_graphs export --run runs/hint_graphs --out runs/hint_bundle
+
+``--transcoders`` (``transcoders.SETS``): ``gemmascope`` (default; the base-model GemmaScope set) or
+``instruct_ft`` (GemmaScope re-fit on ``-it``). A run directory holds one set: ``run.json`` records it (runs
+without one are ``gemmascope``), ``build`` refuses another and ``export`` fetches decoder rows from it.
 
 Input: ``steps.jsonl`` from ``hint_data`` (one row per step to graph: ``row_id, run_id, problem_id, level, cls,
 source, split, hint, hint_value, framing, shots, prompt, completion, step_idx, line, error_type, anchor_char,
@@ -26,7 +32,7 @@ logit node, i.e. the GNN readout anchor, and ``rank`` / ``p_anchor`` record how 
                     anchor_exact, anchor_eot, line_ok,
                     p_anchor, conf`` (1 - p_anchor), ``p_min_line, conf_min`` (min over the line's tokens up to the
                     anchor), ``n_active, batch_size, replacement_score, completeness_score, error_share, seconds,
-                    save_seconds``; plus every ``steps.jsonl`` field except ``prompt``/``completion``, with its
+                    save_seconds, transcoders``; plus every ``steps.jsonl`` field except ``prompt``/``completion``, with its
                     ``step_idx`` renamed ``hint_step_idx``
     graphs/         ``{row_id}.pt``: ``attribution.save_compact`` (re-prunable, ~28 MB at cap 4096)
     records/        ``{problem_id}.pt``: ``{"problem_id", "row_ids", "steps": [...]}``, one step per graphed row
@@ -39,6 +45,7 @@ logit node, i.e. the GNN readout anchor, and ``rank`` / ``p_anchor`` record how 
                     (n_layers, pos)
     resid/          ``{problem_id}.pt``: ``{"keys": [(step_idx, "hint", pos)], "resid": (n, n_layers + 1, d) fp16}``
                     = ``gemma.residual_stream`` at ``pos - 1`` (the graph's last input), as ``experiments``
+    run.json        ``{"transcoders": name}``
     token_classes.pt  ``gemma.token_class_table`` of the model's tokenizer (so ``export`` needs no tokenizer)
     summary.json    counts and checks (rank-1 rate per source, anchor/line checks, scores per class, timings)
 
@@ -67,6 +74,7 @@ import numpy as np
 import torch
 
 from . import attribution, gemma, jsonl
+from .transcoders import SETS
 
 ANCHOR = "hint"  # manifest ``anchor`` of every row: load_study(run, ..., anchor="hint")
 N_TARGETS = attribution.ATTRIBUTION_KW["max_n_logits"]
@@ -82,11 +90,14 @@ CHECK_RULE = {"max_error_share_increase": 0.05, "max_replacement_drop": 0.05, "m
 # Model, tokens and anchors
 # --------------------------------------------------------------------------------------------
 
-def load_model(which: str = "instruct", dtype: str = "bfloat16", device: str | None = None):
-    """``gemma.load_model`` for ``gemma.MODELS[which]`` ("base" or "instruct"); both use the base transcoders
-    (``gemma.TRANSCODER_SET``; same architecture, so ``ReplacementModel`` loads ``-it`` weights unchanged)."""
+def load_model(which: str = "instruct", dtype: str = "bfloat16", device: str | None = None,
+               transcoders: str = "gemmascope"):
+    """``gemma.load_model`` for ``gemma.MODELS[which]`` ("base" or "instruct") with the named transcoder set
+    (``transcoders.SETS``; same architecture, so ``ReplacementModel`` loads ``-it`` weights unchanged)."""
     device = device or ("cuda" if torch.cuda.is_available() else None)
-    return gemma.load_model(device, DTYPES[dtype], gemma.MODELS[which])
+    if transcoders == "gemmascope":  # unchanged call (and test) for the default set
+        return gemma.load_model(device, DTYPES[dtype], gemma.MODELS[which])
+    return gemma.load_model(device, DTYPES[dtype], gemma.MODELS[which], transcoders=transcoders)
 
 
 def free(model=None):
@@ -231,6 +242,21 @@ def graph_scores(graph) -> dict[str, float]:
             "error_share": float(err / (feat + err + tok))}
 
 
+def run_transcoders(out_dir: Path) -> str:
+    """The transcoder set of a run directory: ``run.json``, else ``gemmascope`` (runs made before it existed)."""
+    path = Path(out_dir) / "run.json"
+    return json.loads(path.read_text())["transcoders"] if path.exists() else "gemmascope"
+
+
+def _claim(out_dir: Path, transcoders: str) -> None:
+    """Record the run's transcoder set; refuse a different one (records and graphs depend on it)."""
+    old = run_transcoders(out_dir) if any(out_dir.iterdir()) else transcoders
+    if old != transcoders:
+        raise ValueError(f"{out_dir} was built with transcoders {old!r}, not {transcoders!r}; use a new --out")
+    if not (out_dir / "run.json").exists():
+        jsonl.save_text(out_dir / "run.json", json.dumps({"transcoders": transcoders}))
+
+
 def _sync(cmd: str | None):
     if cmd:
         r = subprocess.run(cmd, shell=True)
@@ -245,11 +271,14 @@ def _graph_name(row_id) -> str:
 
 
 def build(model, steps_path: Path, out_dir: Path, batch_size: int = 64, max_feature_nodes: int = 4096,
-          sync_cmd: str | None = None, sync_every: int = 25, limit: int | None = None) -> dict:
+          sync_cmd: str | None = None, sync_every: int = 25, limit: int | None = None,
+          transcoders: str = "gemmascope") -> dict:
     """Graph every row of ``steps_path`` into ``out_dir`` (format and resume: module docstring). Scoring and saving
     run in a background thread while the GPU attributes the next graph; out-of-memory halves the batch size
-    (``attribution.build_graph_retrying``). Prints seconds per graph. Returns (and writes) ``summary.json``."""
+    (``attribution.build_graph_retrying``). Prints seconds per graph. Returns (and writes) ``summary.json``.
+    ``transcoders``: the name of ``model``'s transcoder set, recorded in ``run.json`` and every manifest row."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    _claim(out_dir, transcoders)
     (out_dir / "graphs").mkdir(exist_ok=True)
     if not (out_dir / "token_classes.pt").exists():
         torch.save(gemma.token_class_table(model.tokenizer), out_dir / "token_classes.pt")
@@ -289,7 +318,8 @@ def build(model, steps_path: Path, out_dir: Path, batch_size: int = 64, max_feat
                    "p_anchor": step["p_anchor"], "conf": 1 - step["p_anchor"],
                    "p_min_line": min(step["line_probs"]), "conf_min": 1 - min(step["line_probs"]),
                    "anchor_exact": step["anchor_exact"], "anchor_eot": step["anchor_eot"], "line_ok": step["line_ok"],
-                   "n_active": len(graph.active_features), "batch_size": bs, "seconds": time.perf_counter() - t}
+                   "n_active": len(graph.active_features), "batch_size": bs, "seconds": time.perf_counter() - t,
+                   "transcoders": transcoders}
             if pending is not None:
                 pending.result()  # at most one graph waits: bounds memory and surfaces errors
             pending = pool.submit(save, graph, row, out_dir / row["graph_path"])
@@ -319,7 +349,7 @@ def summarize(out_dir: Path) -> dict:
     by = lambda key: lambda r: str(r.get(key))  # noqa: E731
     group = lambda f, key: {k: _q([r[key] for r in rows if f(r) == k]) for k in sorted({f(r) for r in rows})}  # noqa: E731
     return {
-        "graphs": len(rows),
+        "graphs": len(rows), "transcoders": run_transcoders(out_dir),
         "by_cls_split": dict(Counter(f"{r.get('cls')}/{r.get('split')}" for r in rows)),
         "rank1_by_source": {k: float(np.mean([r["rank"] == 1 for r in rows if by("source")(r) == k]))
                             for k in sorted({by("source")(r) for r in rows})},
@@ -337,7 +367,7 @@ def summarize(out_dir: Path) -> dict:
 
 
 # --------------------------------------------------------------------------------------------
-# Transcoder-transfer check (base vs instruct through the base transcoders)
+# Transcoder-transfer check (instruct model + a transcoder set vs base model + GemmaScope)
 # --------------------------------------------------------------------------------------------
 
 @torch.no_grad()
@@ -361,14 +391,23 @@ def fvu(sums: list[dict]) -> np.ndarray:
     return (tot["err_sq"] / var).numpy()
 
 
-def check(steps_path: Path, out_dir: Path, n: int = 50, n_graphs: int = 10, seed: int = 0, load=load_model,
-          batch_size: int = 64, max_feature_nodes: int = 4096) -> dict:
-    """Gate before the big run: do the base-model transcoders fit ``gemma-2-2b-it`` about as well as the base model?
+REF = ("base", "gemmascope")  # check's reference configuration (model, transcoder set)
 
-    On ``n`` sampled ``steps.jsonl`` rows (graph inputs ``tokens[:pos]``), for each model in turn (one loaded at a
-    time): per-layer transcoder FVU (``fvu``) and, on the first ``n_graphs`` rows, graph scores (``graph_scores``:
-    replacement, completeness, error-node influence share; same targets as ``build``). ~``2 * n_graphs * 35`` s on
-    an L4. Writes ``check.json``.
+
+def check(steps_path: Path, out_dir: Path, n: int = 50, n_graphs: int = 10, seed: int = 0, load=load_model,
+          batch_size: int = 64, max_feature_nodes: int = 4096, transcoders: str = "gemmascope",
+          compare: bool = False) -> dict:
+    """Gate before the big run: does a transcoder set fit ``gemma-2-2b-it`` about as well as GemmaScope fits base?
+
+    Configurations (model, transcoder set), loaded one at a time with ``load(which, transcoders)``: the reference
+    ``REF`` (base model, ``gemmascope``), then the instruct model with ``transcoders``; with ``compare``, the
+    instruct model with every set in ``SETS`` (all on the same prompts). On ``n`` sampled ``steps.jsonl`` rows
+    (graph inputs ``tokens[:pos]``), each configuration gets per-layer transcoder FVU (``fvu``) and, on the first
+    ``n_graphs`` rows, graph scores (``graph_scores``: replacement, completeness, error-node influence share; same
+    targets as ``build``). ~``n_configs * n_graphs * 35`` s on an L4. Writes ``check.json``: ``models`` (per
+    ``"model/set"``), ``verdicts`` (each instruct configuration vs ``REF``), top-level ``deltas/checks/pass`` of the
+    last configuration (``transcoders``; ``instruct_ft`` under ``compare``) and, under ``compare``, ``gap_closed``:
+    per metric, the share of the instruct/gemmascope gap to ``REF`` that instruct_ft closes (1 = all, < 0 = worse).
 
     Rule (``CHECK_RULE``; differences are paired over the same prompts, instruct - base, median): PASS iff
     error_share rises by <= 0.05, replacement score drops by <= 0.05, completeness drops by <= 0.03, and the mean
@@ -380,10 +419,13 @@ def check(steps_path: Path, out_dir: Path, n: int = 50, n_graphs: int = 10, seed
     """
     rows = jsonl.read(Path(steps_path))
     rows = random.Random(seed).sample(rows, min(n, len(rows)))
-    report = {"n": len(rows), "n_graphs": min(n_graphs, len(rows)), "rule": CHECK_RULE, "models": {}}
+    configs = [REF] + [("instruct", t) for t in (SETS if compare else (transcoders,))]
+    report = {"n": len(rows), "n_graphs": min(n_graphs, len(rows)), "rule": CHECK_RULE, "reference": "/".join(REF),
+              "models": {}}
     per = {}
-    for which in ("base", "instruct"):
-        model, sums, scores = load(which), [], []
+    for which, tc in configs:
+        label = f"{which}/{tc}"
+        model, sums, scores = load(which, tc), [], []
         for i, r in enumerate(rows):
             loc = locate(r, model.tokenizer)
             tokens, pos = loc["tokens"], loc["pos"]
@@ -397,27 +439,44 @@ def check(steps_path: Path, out_dir: Path, n: int = 50, n_graphs: int = 10, seed
                                                             attribution_targets=targets(step).to(model.cfg.device))
                 scores.append({**graph_scores(graph), "seconds": time.perf_counter() - t, "rank": int(stats["rank"][pos])})
                 del graph
-                print(f"{which} graph {i + 1}/{n_graphs}: {scores[-1]}", flush=True)
+                print(f"{label} graph {i + 1}/{n_graphs}: {scores[-1]}", flush=True)
         free(model)
-        per[which] = {"fvu": fvu(sums), "scores": scores}
-        report["models"][which] = {
-            "fvu_by_layer": per[which]["fvu"].tolist(), "fvu_mean": float(per[which]["fvu"].mean()),
+        per[label] = {"fvu": fvu(sums), "scores": scores}
+        report["models"][label] = {
+            "model": which, "transcoders": tc,
+            "fvu_by_layer": per[label]["fvu"].tolist(), "fvu_mean": float(per[label]["fvu"].mean()),
             **{k: _q(s[k] for s in scores) for k in ("replacement_score", "completeness_score", "error_share",
                                                      "seconds", "rank")}}
-    report |= verdict(per)
+    ref = per.pop("/".join(REF))
+    report["verdicts"] = {label: verdict(ref, p) for label, p in per.items()}
+    report |= report["verdicts"]["/".join(configs[-1])]
+    if compare:
+        report["gap_closed"] = gap_closed(*(report["verdicts"][f"instruct/{t}"]["deltas"]
+                                            for t in ("gemmascope", "instruct_ft")))
     out_dir.mkdir(parents=True, exist_ok=True)
     jsonl.save_text(out_dir / "check.json", json.dumps(report, indent=2, default=float))
-    print(f"transcoder transfer: {'PASS' if report['pass'] else 'FAIL'} {report['deltas']}", flush=True)
+    for label, v in report["verdicts"].items():
+        print(f"{label} vs {report['reference']}: {'PASS' if v['pass'] else 'FAIL'} {v['deltas']}", flush=True)
+    if compare:
+        print(f"gap closed by instruct_ft: {report['gap_closed']}", flush=True)
     return report
 
 
-def verdict(per: dict) -> dict:
-    """Apply ``CHECK_RULE`` to per-model ``{"fvu": (n_layers,), "scores": [graph_scores per prompt]}``."""
+def gap_closed(old: dict, new: dict) -> dict:
+    """Per metric of two ``verdict`` deltas (vs the same reference): the share of ``old``'s gap that ``new`` closes
+    (1 = all, 0 = none, < 0 = worse; None if ``old`` has no gap). No gap = delta 0, FVU ratio 1."""
+    zero = {k: float(k == "fvu_ratio_mean") for k in old}
+    return {k: None if old[k] == zero[k] else 1 - (new[k] - zero[k]) / (old[k] - zero[k]) for k in old}
+
+
+def verdict(ref: dict, cand: dict) -> dict:
+    """Apply ``CHECK_RULE`` to a candidate vs the reference, each ``{"fvu": (n_layers,), "scores": [graph_scores per
+    prompt]}`` (scores paired by prompt)."""
     def delta(key):
-        d = [i[key] - b[key] for b, i in zip(per["base"]["scores"], per["instruct"]["scores"])]
+        d = [c[key] - b[key] for b, c in zip(ref["scores"], cand["scores"])]
         return float(np.median(d)) if d else 0.0
     deltas = {k: delta(k) for k in ("error_share", "replacement_score", "completeness_score")}
-    deltas["fvu_ratio_mean"] = float(np.mean(per["instruct"]["fvu"] / per["base"]["fvu"]))
+    deltas["fvu_ratio_mean"] = float(np.mean(cand["fvu"] / ref["fvu"]))
     r = CHECK_RULE
     checks = {"error_share": deltas["error_share"] <= r["max_error_share_increase"],
               "replacement": -deltas["replacement_score"] <= r["max_replacement_drop"],
@@ -519,11 +578,12 @@ def export(run: Path, out: Path, fetch, node_threshold: float = 0.8, edge_thresh
     """Featurize a ``build`` run into a bundle that trains without transcoders or tokenizer (``load_bundle``).
 
     Graphs are re-pruned at the given thresholds (``graph_data.compact_to_data``, as ``load_study``; decoder-PCA
-    columns left at zero, to be fit per fold). ``fetch``: ``graph_data.decoder_fetcher(gemma.load_transcoders())``,
+    columns left at zero, to be fit per fold). ``fetch``: ``graph_data.decoder_fetcher(gemma.load_transcoders(
+    "cpu", run_transcoders(run)))``,
     called once for every (layer, feature) in the pruned graphs. Bundle files:
 
         manifest.json  ``format`` ("hint-bundle/1"), ``n_graphs``, ``thresholds``, ``n_pca``, ``n_decoder_rows``,
-                       ``d_model``, ``source_run``, ``crv`` (file name), file sizes (bytes) and ``mb_per_graph``
+                       ``d_model``, ``source_run``, ``transcoders`` (the run's set), ``crv`` (file name), file sizes (bytes) and ``mb_per_graph``
         rows.jsonl     per graph (bundle order): the run's manifest row + ``prev_line``
         graphs.pt      list of ``pack`` dicts (``unpack`` gives the ``Data``); edge weights bf16 when lossless
         resid.pt       ``{"resid": (n, n_layers + 1, d) fp16}``, residual stream at the anchor's last input
@@ -581,6 +641,7 @@ def export(run: Path, out: Path, fetch, node_threshold: float = 0.8, edge_thresh
     total = sum(sizes.values())
     meta = {"format": BUNDLE_FORMAT, "n_graphs": len(rows), "thresholds": [node_threshold, edge_threshold],
             "n_pca": n_pca, "n_decoder_rows": len(key_arr), "d_model": d_model, "source_run": str(run),
+            "transcoders": run_transcoders(run),
             "crv": "crv.npy",             "bytes": sizes, "mb_per_graph": total / len(rows) / 1e6}
     jsonl.save_text(out / "manifest.json", json.dumps(meta, indent=2))
     print(f"bundle: {len(rows)} graphs, {len(key_arr)} decoder rows, {total / 1e9:.2f} GB "
@@ -662,6 +723,10 @@ def main(argv=None):
     ap.add_argument("--steps", type=Path, help="check/build: hint_data steps.jsonl")
     ap.add_argument("--run", type=Path, help="export: a build output directory")
     ap.add_argument("--model", default="instruct", choices=list(gemma.MODELS), help="build: model")
+    ap.add_argument("--transcoders", choices=SETS, help="check/build: transcoder set of the instruct model "
+                    "(default gemmascope); export: the set the run was built with (default: its run.json)")
+    ap.add_argument("--compare-transcoders", action="store_true",
+                    help="check: the instruct model with every set (and base + gemmascope as the reference)")
     ap.add_argument("--dtype", default="bfloat16", choices=list(DTYPES))
     ap.add_argument("--batch-size", type=int, default=64, help="attribution batch (L4: 64; A100 80GB: try 256+)")
     ap.add_argument("--max-feature-nodes", type=int, default=4096)
@@ -676,16 +741,21 @@ def main(argv=None):
     ap.add_argument("--processes", type=int, default=os.cpu_count(), help="export: for the CRV statistics")
     a = ap.parse_args(argv)
     if a.command == "check":
-        check(a.steps, a.out, a.n, a.n_graphs, load=lambda w: load_model(w, a.dtype),
-              batch_size=a.batch_size, max_feature_nodes=a.max_feature_nodes)
+        check(a.steps, a.out, a.n, a.n_graphs, load=lambda w, t: load_model(w, a.dtype, transcoders=t),
+              batch_size=a.batch_size, max_feature_nodes=a.max_feature_nodes,
+              transcoders=a.transcoders or "gemmascope", compare=a.compare_transcoders)
     elif a.command == "build":
-        build(load_model(a.model, a.dtype), a.steps, a.out, a.batch_size, a.max_feature_nodes, a.sync_cmd,
-              a.sync_every, a.limit)
+        tc = a.transcoders or "gemmascope"
+        build(load_model(a.model, a.dtype, transcoders=tc), a.steps, a.out, a.batch_size, a.max_feature_nodes,
+              a.sync_cmd, a.sync_every, a.limit, transcoders=tc)
     else:
         from .graph_data import decoder_fetcher
 
-        export(a.run, a.out, decoder_fetcher(gemma.load_transcoders("cpu")), a.node_threshold, a.edge_threshold,
-               a.n_pca, processes=a.processes)
+        tc = run_transcoders(a.run)
+        if a.transcoders and a.transcoders != tc:
+            raise SystemExit(f"{a.run} was built with transcoders {tc!r}, not {a.transcoders!r}")
+        export(a.run, a.out, decoder_fetcher(gemma.load_transcoders("cpu", tc)), a.node_threshold,
+               a.edge_threshold, a.n_pca, processes=a.processes)
 
 
 if __name__ == "__main__":

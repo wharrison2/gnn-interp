@@ -11,11 +11,11 @@ from pathlib import Path
 
 import torch
 
-MODELS = {"base": "google/gemma-2-2b", "instruct": "google/gemma-2-2b-it"}  # both use the base-model transcoders
+MODELS = {"base": "google/gemma-2-2b", "instruct": "google/gemma-2-2b-it"}  # transcoder set: load_model(transcoders=)
 MODEL_NAME = MODELS["base"]
 # Gemma 2 chat turn (BOS is prepended by ``ensure_tokenized``); the reply ends with <end_of_turn>.
 CHAT_TEMPLATE = "<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n"
-TRANSCODER_SET = "mntss/gemma-scope-transcoders"
+TRANSCODER_SET = "mntss/gemma-scope-transcoders"  # the "gemmascope" set; others: ``transcoders.SETS``
 OPERATORS = set("+-*/=()")
 DIGIT, OPERATOR, OTHER = 0, 1, 2  # coarse token classes (never token identity)
 
@@ -30,15 +30,22 @@ class Step:
 
 
 def load_model(device: str | None = None, dtype: torch.dtype = torch.float32, model_name: str = MODEL_NAME,
-               **kwargs):
-    """Load the circuit-tracer ``ReplacementModel`` (Gemma 2 2B, base or ``-it``, with GemmaScope transcoders).
+               transcoders: str = "gemmascope", **kwargs):
+    """Load the circuit-tracer ``ReplacementModel`` (Gemma 2 2B, base or ``-it``) with a named transcoder set.
 
-    The transcoders were trained on the base model; on ``-it`` expect larger errors (measured by ``experiments``).
-    ``kwargs`` go to ``ReplacementModel.from_pretrained`` (e.g. ``lazy_encoder``, ``lazy_decoder``).
+    ``gemmascope`` (default) was trained on the base model; on ``-it`` expect larger errors (measured by
+    ``experiments``); ``instruct_ft`` is re-fit on ``-it`` (``transcoders``). ``kwargs`` go to
+    ``ReplacementModel.from_pretrained`` (e.g. ``lazy_encoder``, ``lazy_decoder``).
     """
     from circuit_tracer import ReplacementModel
 
-    return ReplacementModel.from_pretrained(model_name, TRANSCODER_SET, device=device, dtype=dtype, **kwargs)
+    if transcoders == "gemmascope":
+        return ReplacementModel.from_pretrained(model_name, TRANSCODER_SET, device=device, dtype=dtype, **kwargs)
+    from .transcoders import load_set
+
+    lazy = {k: kwargs.pop(k) for k in ("lazy_encoder", "lazy_decoder") if k in kwargs}
+    ts = load_set(transcoders, torch.device(device) if device else None, dtype, **lazy)
+    return ReplacementModel.from_pretrained_and_transcoders(model_name, ts, device=device, dtype=dtype, **kwargs)
 
 
 def is_chat(model) -> bool:
@@ -46,12 +53,12 @@ def is_chat(model) -> bool:
     return model.cfg.model_name.endswith("-it")
 
 
-def load_transcoders(device: str = "cpu"):
-    """Load only the transcoder set, with encoders and decoders read from disk on demand (~4 GB less RAM than
-    loading the encoders), e.g. to fetch decoder vectors on CPU."""
-    from circuit_tracer.utils.hf_utils import load_transcoder_from_hub
+def load_transcoders(device: str = "cpu", transcoders: str = "gemmascope"):
+    """Load only the named transcoder set, with encoders and decoders read from disk on demand (~4 GB less RAM
+    than loading the encoders), e.g. to fetch decoder vectors on CPU."""
+    from .transcoders import load_set
 
-    return load_transcoder_from_hub(TRANSCODER_SET, device=torch.device(device), lazy_encoder=True)[0]
+    return load_set(transcoders, torch.device(device), lazy_encoder=True)
 
 
 @torch.no_grad()
