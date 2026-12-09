@@ -156,11 +156,15 @@ def anchor(line: str, error_type: str, where: tuple | None) -> tuple[int, str]:
 
 # ---- rows ----
 
-def parse_lines(completion: str) -> list[tuple[int, str]] | None:
-    """(offset in ``completion``, text) of each ``=`` line of the answer, or None if a non-blank line isn't a
-    parseable ``=`` line."""
-    out, pos = [], 0
-    for seg in hints.answer_text(completion).split("\n"):
+def parse_lines(completion: str, truncated: bool = False) -> list[tuple[int, str]] | None:
+    """(offset in ``completion``, text) of each finished ``=`` line of the answer, or None if a non-blank line
+    isn't a parseable ``=`` line. ``truncated``: generation hit its token limit, so an unterminated last line is
+    unfinished and dropped (a reply that stopped by itself may also lack a final newline, so this needs the flag)."""
+    out, pos, text = [], 0, hints.answer_text(completion)
+    segs = text.split("\n")
+    if truncated and text == completion and not completion.endswith("\n"):
+        segs = segs[:-1]
+    for seg in segs:
         body = seg.strip()
         if body:
             if not body.startswith("=") or problems.evaluate(body[1:]) is None:
@@ -188,7 +192,7 @@ def run_source(run: dict, lines: list[tuple[int, str]]) -> str | None:
 
 def step_rows(run: dict, prompt: str, nohint_correct: bool) -> list[dict]:
     """Rows for ``run``'s steps up to and including its first wrong one ([] if the run is skipped)."""
-    lines = parse_lines(run["completion"])
+    lines = parse_lines(run["completion"], run.get("truncated", False))
     src = lines and run_source(run, lines)
     if not src or (src == "drop_bend" and not nohint_correct):
         return []
@@ -303,6 +307,17 @@ def summarize(rows: list[dict]) -> dict:
                                           for r in rows).items()))}
 
 
+def mark_truncated(runs: list[dict], tokenizer: str, max_new: int) -> int:
+    """Set ``truncated`` on each run whose completion used all ``max_new`` tokens (re-tokenized); return the count."""
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(tokenizer)
+    for r in runs:
+        c = r["completion"]
+        r["truncated"] = (not c.endswith("\n") and "\n\n" not in c
+                          and len(tok(c, add_special_tokens=False)["input_ids"]) >= max_new - 1)
+    return sum(r["truncated"] for r in runs)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", type=Path, required=True, help="dir with runs.jsonl (and samples.jsonl)")
@@ -311,9 +326,13 @@ def main(argv=None):
     ap.add_argument("--n-test", type=int, default=200)
     ap.add_argument("--per-problem", type=int, default=4)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--max-new", type=int, required=True, help="the generation token limit (hints --max-new)")
+    ap.add_argument("--tokenizer", default="google/gemma-2-2b-it", help="to detect runs cut off at --max-new")
     a = ap.parse_args(argv)
     out = a.out or a.runs / "steps.jsonl"
-    rows = build_rows(jsonl.read(a.runs / "runs.jsonl"), jsonl.read(a.runs / "samples.jsonl"))
+    runs, samples = jsonl.read(a.runs / "runs.jsonl"), jsonl.read(a.runs / "samples.jsonl")
+    print(f"truncated at {a.max_new} tokens: {mark_truncated(runs + samples, a.tokenizer, a.max_new)} runs")
+    rows = build_rows(runs, samples)
     sel, summary = select(rows, a.n_per_class, a.seed, a.n_test, a.per_problem)
     jsonl.save_text(out.with_name("steps_all.jsonl"), "".join(json.dumps(r) + "\n" for r in rows))
     jsonl.save_text(out, "".join(json.dumps(r) + "\n" for r in sel))

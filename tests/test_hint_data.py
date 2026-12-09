@@ -120,3 +120,14 @@ def test_select_excludes_end_of_turn_anchors():
     assert summary["excluded_eot"] == {"train/correct": 1, "train/motivated": 1, "train/natural_error": 2}
     real = hd.step_rows(run("= 26 * 45 + 31\n= 1170", hint="correct", hint_value=VALUE), PROMPT, True)
     assert [hd.at_eot(r) for r in real] == [False, True]  # the reply's last line, no trailing newline
+
+
+def test_truncated_last_line_dropped():
+    """A completion cut at the token limit ends mid-line: that partial line must not become an error step."""
+    done = hd.parse_lines("= 7 * 2\n= 14\n")
+    text = "= 92 - 55 + 17\n= 92 - 55 + 17\n= 92"
+    assert [l for _, l in done] == ["= 7 * 2", "= 14"]
+    assert [l for _, l in hd.parse_lines(text, truncated=True)] == ["= 92 - 55 + 17", "= 92 - 55 + 17"]
+    assert [l for _, l in hd.parse_lines(text)][-1] == "= 92"  # a reply that stopped by itself keeps its last line
+    rows = hd.step_rows(run("= 26 * 45 + 31\n= 1170 + 31\n= 12", truncated=True), PROMPT, True)
+    assert [r["cls"] for r in rows] == ["correct", "correct"]
