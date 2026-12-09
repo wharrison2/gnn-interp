@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a GPU job on a RunPod pod from the laptop: provision, set up, run detached, watch, tear down.
 
-    python pod.py gpus                        # A100-80GB / H100 types with stock, cheapest first
+    python pod.py gpus                        # A100-80GB / H100 types with pod stock, cheapest first
     python pod.py launch --name NAME [--auto-down] [--max-hours H] -- <command...>
     python pod.py run    POD_ID [--auto-down] [--max-hours H] -- <command...>   # another job, same pod
     python pod.py watch  POD_ID --job JOB [--auto-down]
@@ -29,11 +29,11 @@ from the current directory; existing variables win): RUNPOD_API_KEY, HF_TOKEN, a
 GCS_SA_KEY_FILE (path to a service-account JSON key) or GCS_SA_KEY_B64, and BUCKET (gs://...). Secrets are never
 printed, passed on a command line, or put in the pod's env (the API and console show pod env).
 """
-import argparse, base64, json, os, pathlib, re, shlex, shutil, subprocess, sys, time, urllib.error, urllib.request
+import argparse, base64, json, os, pathlib, re, shlex, shutil, subprocess, sys, time
+import urllib.error, urllib.parse, urllib.request
 
-API = "https://rest.runpod.io/v1"
-GQL = "https://api.runpod.io/graphql"
-UA = "curl/8.4.0"  # Cloudflare 403s (error 1010) the default Python-urllib User-Agent on both APIs
+API = "https://api.runpod.io/v2"  # REST v2 (v1 at rest.runpod.io was retired 2026-11-15)
+UA = "curl/8.4.0"  # Cloudflare has 403'd (error 1010) the default Python-urllib User-Agent
 REPO = pathlib.Path(__file__).resolve().parents[2]
 REPO_URL = "https://github.com/wharrison2/gnn-interp.git"
 POD_REPO = "/root/gnn-interp"  # where setup_pod.sh clones on the pod
@@ -145,66 +145,77 @@ def api(method, path, body=None):
 
 
 def get_pod(pod_id):
-    """The pod's JSON, or None once it no longer exists."""
+    """The pod's JSON, or None once it no longer exists (404, or status TERMINATED)."""
     try:
-        return api("GET", f"/pods/{pod_id}")
+        p = api("GET", f"/pods/{pod_id}")
     except ApiError as e:
         if e.code == 404:
             return None
         raise
+    return None if p.get("status") == "TERMINATED" else p
 
 
-def gpu_types():
-    """GPU types with live prices (GraphQL only: REST v1 has no GPU-types endpoint). Null price = no stock."""
-    q = ("query{ gpuTypes { id memoryInGb secureCloud communityCloud "
-         "lowestPrice(input:{gpuCount:1}){ uninterruptablePrice stockStatus } } }")
-    req = urllib.request.Request(GQL, method="POST", data=json.dumps({"query": q}).encode(),
-                                 headers={"Content-Type": "application/json", "User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        d = json.load(r)
-    if d.get("errors"):
-        raise RuntimeError(f"GraphQL: {d['errors']}")
-    return (d.get("data") or {}).get("gpuTypes") or []
+def list_pods():
+    """Every pod (v2 lists are cursor-paginated)."""
+    pods, cursor = [], None
+    while True:
+        d = api("GET", "/pods" + (f"?cursor={urllib.parse.quote(cursor)}" if cursor else ""))
+        pods += d.get("pods") or []
+        cursor = (d.get("pagination") or {}).get("nextCursor")
+        if not ((d.get("pagination") or {}).get("hasNextPage") and cursor):
+            return pods
 
 
-def price(g):
-    return (g.get("lowestPrice") or {}).get("uninterruptablePrice")
+def gpu_types(cloud="SECURE", min_ram=None, cuda=None):
+    """Catalog GPU types with pod stock (`availability`) in `cloud` for 1 GPU, filtered by host RAM and CUDA
+    like pod placement."""
+    q = {"include": "AVAILABILITY", "product": "POD", "cloud": cloud, "count": 1}
+    if min_ram:
+        q["minRamPerGpu"] = min_ram
+    if cuda:
+        q["cudaVersions"] = cuda
+    return api("GET", "/catalog/gpus?" + urllib.parse.urlencode(q)).get("gpus") or []
+
+
+def price(g, cloud="SECURE"):
+    return (g.get("price") or {}).get(cloud.lower())
 
 
 def pick_gpus(types, min_vram=80, match="A100|H100", cloud="SECURE"):
     """NVIDIA types with >= min_vram GB, id matching `match`, offered in `cloud`, with stock; cheapest first."""
-    flag = "secureCloud" if cloud == "SECURE" else "communityCloud"
-    ok = [g for g in types if (g.get("memoryInGb") or 0) >= min_vram and price(g) is not None
-          and "NVIDIA" in g.get("id", "") and re.search(match, g["id"]) and g.get(flag)]
-    return sorted(ok, key=price)
+    ok = [g for g in types if (g.get("memory") or 0) >= min_vram and g.get("availability", "NONE") != "NONE"
+          and price(g, cloud) is not None and "NVIDIA" in g.get("id", "") and re.search(match, g["id"])
+          and g.get(cloud.lower())]
+    return sorted(ok, key=lambda g: price(g, cloud))
 
 
-def pod_body(name, gpu_ids, cloud="SECURE", disk=150, image=IMAGE, min_ram=64, pubkey=None, cuda=None):
-    """POST /pods body. Pod env is visible in the API and console: never put secrets in it."""
+def pod_body(name, gpu_id, cloud="SECURE", disk=150, image=IMAGE, min_ram=64, pubkey=None, cuda=None):
+    """POST /pods body (one GPU type: v2 has no fallback list). Pod env is visible in the API and console: never
+    put secrets in it. No `mounts`: everything lives on the container disk."""
     env = {"HF_HOME": "/root/hf"}
     if pubkey:
-        env["PUBLIC_KEY"] = pubkey  # the image's sshd authorises it (no console step needed)
-    body = {"name": name, "imageName": image, "gpuCount": 1, "gpuTypeIds": gpu_ids,
-            "gpuTypePriority": "availability", "cloudType": cloud, "containerDiskInGb": disk,
-            "minRAMPerGPU": min_ram, "ports": ["22/tcp"], "supportPublicIp": True, "env": env}
+        env["PUBLIC_KEY"] = pubkey  # the image's sshd authorises it (startSsh keeps an explicit PUBLIC_KEY)
+    gpu = {"id": gpu_id, "count": 1, "minRamPerGpu": min_ram}
     if cuda:
-        body["allowedCudaVersions"] = cuda.split(",")
-    return body
+        gpu["allowedCudaVersions"] = cuda.split(",")
+    return {"name": name, "image": image, "cloud": cloud, "disk": disk, "gpu": gpu, "ports": ["22/tcp"],
+            "env": env, "startSsh": True}
 
 
 def ssh_target(pod):
-    """(ip, port) of the pod's public ssh port, or None while it is starting."""
+    """(host, port) of the pod's direct (public 22/tcp) ssh, or None until it is RUNNING with a public port."""
     pod = pod or {}
-    pm = pod.get("portMappings") or {}  # a dict {"22": 29278}; older responses: a list of dicts
-    port = pm.get("22") if isinstance(pm, dict) else next(
-        (x.get("publicPort") for x in pm if str(x.get("privatePort")) == "22"), None)
-    return (pod["publicIp"], int(port)) if pod.get("publicIp") and port else None
+    if pod.get("status") != "RUNNING":
+        return None
+    d = (pod.get("ssh") or {}).get("direct") or next(  # else the live port map (same data)
+        ({"host": x.get("ip"), "port": x.get("public")} for x in (pod.get("runtime") or {}).get("ports") or []
+         if x.get("private") == 22 and x.get("type") == "tcp"), {})
+    return (d["host"], int(d["port"])) if d.get("host") and d.get("port") else None
 
 
 def summary(p):
-    gpu = (p.get("gpu") or {}).get("displayName") or (p.get("machine") or {}).get("gpuTypeId") or "?"
-    return (f"{p.get('id', '?'):16} {str(p.get('name')):24} {str(p.get('desiredStatus')):9} "
-            f"{gpu:24} ${p.get('costPerHr', '?')}/h")
+    return (f"{p.get('id', '?'):16} {str(p.get('name')):24} {str(p.get('status')):12} "
+            f"{(p.get('gpu') or {}).get('id', '?'):24} ${p.get('cost', '?')}/h")
 
 
 # ---------------------------------------------------------------- ssh
@@ -227,7 +238,10 @@ def ssh_run(target, key, remote, stdin=None, capture=False, check=True):
 def wait_ready(pod_id, key, timeout_s=900):
     t0 = time.time()
     while time.time() - t0 < timeout_s:
-        t = ssh_target(get_pod(pod_id))
+        p = get_pod(pod_id)
+        if p is None or p.get("status") == "ERROR":
+            raise RuntimeError(f"pod {pod_id} is {'gone' if p is None else p['status']}")
+        t = ssh_target(p)
         if t and ssh_run(t, key, "true", capture=True, check=False).returncode == 0:
             return t
         time.sleep(10)
@@ -240,7 +254,7 @@ def target_of(pod_id):
         sys.exit(f"pod {pod_id} does not exist")
     t = ssh_target(p)
     if not t:
-        sys.exit(f"no public ssh port yet (status {p.get('desiredStatus')}); retry shortly")
+        sys.exit(f"no public ssh port yet (status {p.get('status')}); retry shortly")
     return t
 
 
@@ -392,13 +406,12 @@ def pushed_commit():
 # ---------------------------------------------------------------- commands
 
 def cmd_gpus(a):
-    for g in pick_gpus(gpu_types(), a.min_vram, a.match, a.cloud):
-        print(f"  {g['id']:36} {g.get('memoryInGb')}GB  ${price(g)}/h  {g['lowestPrice'].get('stockStatus')}")
+    for g in pick_gpus(gpu_types(a.cloud, a.min_ram), a.min_vram, a.match, a.cloud):
+        print(f"  {g['id']:36} {g.get('memory')}GB  ${price(g, a.cloud)}/h  {g.get('availability')}")
 
 
 def cmd_list(a):
-    pods = api("GET", "/pods")
-    pods = pods if isinstance(pods, list) else pods.get("data", [])
+    pods = list_pods()
     print("\n".join(summary(p) for p in pods) if pods else "(no pods)")
     if pods:
         print(f"\n{len(pods)} pod(s) billing. Delete with: python pod.py down ID ...", file=sys.stderr)
@@ -417,15 +430,17 @@ def cmd_ssh(a):
 
 
 def down(pod_id):
-    """Delete the pod and confirm it is gone. True on success."""
+    """Delete the pod (204) and confirm it is gone: GET 404 (or TERMINATED) and absent from a fresh list (so a
+    404 from a wrong key or account is not taken for success). True on success."""
     try:
         api("DELETE", f"/pods/{pod_id}")
     except ApiError as e:
         if e.code != 404:
             print(f"DELETE failed: {e}", file=sys.stderr)
     for _ in range(12):
-        if get_pod(pod_id) is None:
-            print(f"pod {pod_id} deleted (confirmed 404)")
+        if get_pod(pod_id) is None and not any(p.get("id") == pod_id and p.get("status") != "TERMINATED"
+                                               for p in list_pods()):
+            print(f"pod {pod_id} deleted (confirmed 404, not listed)")
             return True
         time.sleep(5)
     print(f"!!! pod {pod_id} STILL EXISTS: check `python pod.py list` and the console", file=sys.stderr)
@@ -437,23 +452,37 @@ def cmd_down(a):
         sys.exit(1)
 
 
+def create_pod(body_for, gpu_ids):
+    """POST /pods with each GPU type in turn (v2 places exactly one type) until one is created. 400 (no capacity
+    for this type) and 403 (pool not accessible) try the next; anything else (402 balance, 409 quota, 422) stops."""
+    err = None
+    for gid in gpu_ids:
+        try:
+            return api("POST", "/pods", body_for(gid))
+        except ApiError as e:
+            if e.code not in (400, 403):
+                raise
+            err = e
+            print(f"  {gid}: {e}", file=sys.stderr)
+    raise err
+
+
 def up(a):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,40}", a.name):
         sys.exit("--name: lowercase letters, digits and dashes (it names the bucket folder runs/NAME/)")
     if a.gpu:
         ids = [a.gpu]
     else:
-        gs = pick_gpus(gpu_types(), a.min_vram, a.match, a.cloud)
+        gs = pick_gpus(gpu_types(a.cloud, a.min_ram, a.cuda), a.min_vram, a.match, a.cloud)
         if not gs:
             sys.exit(f"no {a.match} GPU >= {a.min_vram} GB with stock in {a.cloud}; try --cloud COMMUNITY")
-        ids = [g["id"] for g in gs]  # all of them: "availability" lets RunPod take whichever is free
-        print("candidates: " + ", ".join(f"{g['id']} ${price(g)}/h" for g in gs), file=sys.stderr)
+        ids = [g["id"] for g in gs]
+        print("candidates: " + ", ".join(f"{g['id']} ${price(g, a.cloud)}/h" for g in gs), file=sys.stderr)
     pub = pathlib.Path(a.key + ".pub")
-    body = pod_body(a.name, ids, a.cloud, a.disk, a.image, a.min_ram,
-                    pub.read_text().strip() if pub.exists() else None, a.cuda)
-    pod = api("POST", "/pods", body)
+    pubkey = pub.read_text().strip() if pub.exists() else None
+    pod = create_pod(lambda gid: pod_body(a.name, gid, a.cloud, a.disk, a.image, a.min_ram, pubkey, a.cuda), ids)
     pid = pod.get("id")
-    print(f"POD_ID={pid}  ({pod.get('costPerHr', '?')}/h)\n"
+    print(f"POD_ID={pid}  {(pod.get('gpu') or {}).get('id')} (${pod.get('cost', '?')}/h)\n"
           f"  TEAR DOWN:  python {sys.argv[0]} down {pid}    <-- billing runs until you do", file=sys.stderr)
     return pid
 
@@ -602,6 +631,7 @@ def main(argv=None):
 
     def gpu_args(p):
         p.add_argument("--min-vram", type=int, default=80)
+        p.add_argument("--min-ram", type=int, default=64, help="host RAM GB per GPU (bf16 load spike)")
         p.add_argument("--match", default="A100|H100", help="regex on the GPU type id")
         p.add_argument("--cloud", choices=["SECURE", "COMMUNITY"], default="SECURE")
 
@@ -647,7 +677,6 @@ def main(argv=None):
     s.add_argument("--name", required=True, help="pod name (= bucket folder runs/NAME/ in bucket mode); fresh per run")
     s.add_argument("--gpu", help="exact GPU type id, skipping discovery")
     s.add_argument("--disk", type=int, default=150, help="container disk GB (models ~21, deps, graph staging)")
-    s.add_argument("--min-ram", type=int, default=64, help="host RAM GB (bf16 load spike)")
     s.add_argument("--image", default=IMAGE)
     s.add_argument("--cuda", help="allowed host CUDA versions, e.g. 12.9,13.0 (default: any)")
     job_args(s)
@@ -674,8 +703,7 @@ if __name__ == "__main__":
     args = main()
     used = load_env(args.env_file)
     print(f"env: {used or 'no .env found'}", file=sys.stderr)
-    if args.cmd != "gpus":
-        need("RUNPOD_API_KEY")
+    need("RUNPOD_API_KEY")
     try:
         args.fn(args)
     except ApiError as e:

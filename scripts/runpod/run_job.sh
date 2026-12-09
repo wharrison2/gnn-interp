@@ -125,7 +125,9 @@ if [[ $AUTO_DOWN == 1 ]]; then
   penv() { tr '\0' '\n' < /proc/1/environ | sed -n "s/^$1=//p"; }
   id=${RUNPOD_POD_ID:-$(penv RUNPOD_POD_ID)}
   echo "=== AUTO_DOWN: deleting pod $id"
-  RUNPOD_API_KEY=$(penv RUNPOD_API_KEY) runpodctl remove pod "$id" \
-    || curl -fsS -X DELETE -H "Authorization: Bearer $(penv RUNPOD_API_KEY)" "https://rest.runpod.io/v1/pods/$id" \
+  # REST v2 first (curl is in the image); then runpodctl, new (`pod delete`) or old (`remove pod`) syntax
+  key=$(penv RUNPOD_API_KEY)
+  curl -fsS -X DELETE -H "Authorization: Bearer $key" "https://api.runpod.io/v2/pods/$id" \
+    || RUNPOD_API_KEY=$key runpodctl pod delete "$id" || RUNPOD_API_KEY=$key runpodctl remove pod "$id" \
     || echo "=== self-delete failed: the laptop watcher (pod.py watch --auto-down) or you must delete it"
 fi

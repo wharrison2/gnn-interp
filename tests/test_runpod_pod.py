@@ -12,22 +12,31 @@ spec = importlib.util.spec_from_file_location("runpod_pod", ROOT / "scripts/runp
 pod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pod)
 
-TYPES = [  # canned GraphQL gpuTypes
-    {"id": "NVIDIA H100 80GB HBM3", "memoryInGb": 80, "secureCloud": True, "communityCloud": True,
-     "lowestPrice": {"uninterruptablePrice": 2.69, "stockStatus": "Low"}},
-    {"id": "NVIDIA A100 80GB PCIe", "memoryInGb": 80, "secureCloud": True, "communityCloud": False,
-     "lowestPrice": {"uninterruptablePrice": 1.19, "stockStatus": "High"}},
-    {"id": "NVIDIA A100-SXM4-40GB", "memoryInGb": 40, "secureCloud": True, "communityCloud": True,
-     "lowestPrice": {"uninterruptablePrice": 0.9, "stockStatus": "High"}},
-    {"id": "NVIDIA H100 PCIe", "memoryInGb": 80, "secureCloud": True, "communityCloud": True,
-     "lowestPrice": {"uninterruptablePrice": None, "stockStatus": None}},  # no stock
-    {"id": "NVIDIA H200", "memoryInGb": 141, "secureCloud": True, "communityCloud": True,
-     "lowestPrice": {"uninterruptablePrice": 3.59, "stockStatus": "Medium"}},
-    {"id": "AMD Instinct MI300X OAM", "memoryInGb": 192, "secureCloud": True, "communityCloud": False,
-     "lowestPrice": {"uninterruptablePrice": 2.49, "stockStatus": "Low"}},
-    {"id": "NVIDIA RTX A6000", "memoryInGb": 48, "secureCloud": True, "communityCloud": True,
-     "lowestPrice": None},
+def gpu(id_, mem, avail, secure=2.0, community=1.0, in_secure=True, in_community=True):
+    """A canned v2 /catalog/gpus entry (include=AVAILABILITY&product=POD, for one cloud)."""
+    return {"id": id_, "name": id_, "manufacturer": "AMD" if id_.startswith("AMD") else "NVIDIA", "memory": mem,
+            "secure": in_secure, "community": in_community, "price": {"secure": secure, "community": community},
+            "maxCount": {"secure": 8, "community": 8}, "availability": avail}
+
+
+TYPES = [
+    gpu("NVIDIA H100 80GB HBM3", 80, "LOW", 4.39, 2.69),
+    gpu("NVIDIA A100 80GB PCIe", 80, "HIGH", 2.09, 1.19, in_community=False),
+    gpu("NVIDIA A100-SXM4-40GB", 40, "HIGH", 1.5, 0.9),
+    gpu("NVIDIA H100 PCIe", 80, "NONE", 2.89, 1.99),  # no stock
+    gpu("NVIDIA H200", 141, "MEDIUM", 5.29, 3.59),
+    gpu("AMD Instinct MI300X OAM", 192, "LOW", 2.49, 1.0, in_community=False),
+    gpu("NVIDIA RTX A6000", 48, "HIGH", 0.5, 0.3),
 ]
+
+# canned v2 GET /v2/pods/{id} (trimmed; ids and IPs made up)
+POD = {"id": "abc123", "name": "gnn-x", "status": "RUNNING", "cost": 2.09, "cloud": "SECURE",
+       "gpu": {"id": "NVIDIA A100 80GB PCIe", "count": 1, "memory": 117, "vcpuCount": 16},
+       "ports": ["22/tcp"], "env": {"HF_HOME": "/root/hf"}, "mounts": {},
+       "ssh": {"direct": {"host": "1.2.3.4", "port": 40022, "username": "root", "command": "ssh root@1.2.3.4 -p 40022"},
+               "proxy": {"host": "ssh.runpod.io", "port": 22, "username": "abc123-64411eb2",
+                         "command": "ssh abc123-64411eb2@ssh.runpod.io"}},
+       "runtime": {"uptime": 60, "ports": [{"ip": "1.2.3.4", "private": 22, "public": 40022, "type": "tcp"}]}}
 
 
 def ids(gs):
@@ -36,6 +45,7 @@ def ids(gs):
 
 def test_pick_gpus_default_cheapest_first():
     assert ids(pod.pick_gpus(TYPES)) == ["NVIDIA A100 80GB PCIe", "NVIDIA H100 80GB HBM3"]
+    assert pod.price(TYPES[0], "COMMUNITY") == 2.69
 
 
 def test_pick_gpus_community_and_match():
@@ -126,20 +136,79 @@ def test_manifest_and_check_pulled(tmp_path):
     assert pod.norm_paths(["runs/hint_bundle", "x"]) == ["hint_bundle", "x"]
 
 
-def test_pod_body_has_no_secrets():
-    b = pod.pod_body("gnn-x", ["NVIDIA A100 80GB PCIe"], pubkey="ssh-ed25519 AAA me", cuda="12.9,13.0")
-    assert b["env"] == {"HF_HOME": "/root/hf", "PUBLIC_KEY": "ssh-ed25519 AAA me"}
-    assert b["allowedCudaVersions"] == ["12.9", "13.0"] and b["cloudType"] == "SECURE"
-    assert b["ports"] == ["22/tcp"] and b["containerDiskInGb"] == 150
-    assert "allowedCudaVersions" not in pod.pod_body("gnn-x", ["g"])
+def test_pod_body_v2_shape_no_secrets():
+    b = pod.pod_body("gnn-x", "NVIDIA A100 80GB PCIe", pubkey="ssh-ed25519 AAA me", cuda="12.9,13.0")
+    assert b == {"name": "gnn-x", "image": pod.IMAGE, "cloud": "SECURE", "disk": 150, "ports": ["22/tcp"],
+                 "gpu": {"id": "NVIDIA A100 80GB PCIe", "count": 1, "minRamPerGpu": 64,
+                         "allowedCudaVersions": ["12.9", "13.0"]},
+                 "env": {"HF_HOME": "/root/hf", "PUBLIC_KEY": "ssh-ed25519 AAA me"}, "startSsh": True}
+    assert "allowedCudaVersions" not in pod.pod_body("gnn-x", "g")["gpu"]
 
 
 def test_ssh_target():
-    assert pod.ssh_target({"publicIp": "1.2.3.4", "portMappings": {"22": 40022}}) == ("1.2.3.4", 40022)
-    assert pod.ssh_target({"publicIp": "1.2.3.4", "portMappings": [{"privatePort": 22, "publicPort": 5}]}) \
-        == ("1.2.3.4", 5)
-    assert pod.ssh_target({"publicIp": "", "portMappings": {}}) is None
+    assert pod.ssh_target(POD) == ("1.2.3.4", 40022)
+    no_direct = {**POD, "ssh": {"direct": None, "proxy": POD["ssh"]["proxy"]}}
+    assert pod.ssh_target(no_direct) == ("1.2.3.4", 40022)  # from runtime.ports
+    assert pod.ssh_target({**no_direct, "runtime": None}) is None  # provisioning / list response
+    assert pod.ssh_target({**POD, "status": "EXITED"}) is None
     assert pod.ssh_target(None) is None
+
+
+def test_summary():
+    assert pod.summary(POD).split() == ["abc123", "gnn-x", "RUNNING", "NVIDIA", "A100", "80GB", "PCIe", "$2.09/h"]
+
+
+def fake_api(responses, calls):
+    """api() stand-in: pops canned (status or None, json) per call; records (method, path, body)."""
+    def api(method, path, body=None):
+        calls.append((method, path, body))
+        code, out = responses.pop(0)
+        if code:
+            raise pod.ApiError(code, json.dumps(out))
+        return out
+    return api
+
+
+def test_get_pod_gone(monkeypatch):
+    nf = {"title": "Not Found", "status": 404, "detail": "pod not found"}
+    monkeypatch.setattr(pod, "api", fake_api([(None, POD), (None, {**POD, "status": "TERMINATED"}), (404, nf)], []))
+    assert pod.get_pod("abc123") == POD
+    assert pod.get_pod("abc123") is None and pod.get_pod("abc123") is None
+
+
+def test_list_pods_paginates(monkeypatch):
+    calls = []
+    monkeypatch.setattr(pod, "api", fake_api([
+        (None, {"pods": [POD], "pagination": {"hasNextPage": True, "nextCursor": "c/1="}}),
+        (None, {"pods": [{**POD, "id": "p2"}], "pagination": {"hasNextPage": False, "nextCursor": None}})], calls))
+    assert [p["id"] for p in pod.list_pods()] == ["abc123", "p2"]
+    assert [c[1] for c in calls] == ["/pods", "/pods?cursor=c/1%3D"]
+
+
+def test_create_pod_tries_next_gpu_type(monkeypatch):
+    calls = []
+    no_cap = {"title": "Bad Request", "status": 400, "detail": "no capacity"}
+    monkeypatch.setattr(pod, "api", fake_api([(400, no_cap), (403, {}), (None, POD)], calls))
+    body = lambda gid: pod.pod_body("gnn-x", gid)
+    assert pod.create_pod(body, ["g1", "g2", "g3"]) == POD
+    assert [(m, p, b["gpu"]["id"]) for m, p, b in calls] == [("POST", "/pods", g) for g in ("g1", "g2", "g3")]
+    for code in (402, 409, 422):  # not a capacity problem: stop at the first type
+        calls.clear()
+        monkeypatch.setattr(pod, "api", fake_api([(code, {}), (None, POD)], calls))
+        with pytest.raises(pod.ApiError):
+            pod.create_pod(body, ["g1", "g2"])
+        assert len(calls) == 1
+    monkeypatch.setattr(pod, "api", fake_api([(400, no_cap)], []))
+    with pytest.raises(pod.ApiError):
+        pod.create_pod(body, ["g1"])
+
+
+def test_down_confirms(monkeypatch):
+    calls = []
+    empty = {"pods": [], "pagination": {"hasNextPage": False, "nextCursor": None}}
+    monkeypatch.setattr(pod, "api", fake_api([(None, {}), (404, {}), (None, empty)], calls))
+    assert pod.down("abc123")
+    assert calls == [("DELETE", "/pods/abc123", None), ("GET", "/pods/abc123", None), ("GET", "/pods", None)]
 
 
 def test_cli_parsing():
