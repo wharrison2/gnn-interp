@@ -328,6 +328,42 @@ def crv_matrix_fit_predict(X: np.ndarray, y: np.ndarray, model: str = "hgb") -> 
 
 
 # --------------------------------------------------------------------------------------------
+# 4b. Residual-stream probes
+# --------------------------------------------------------------------------------------------
+
+def probe_model(C: float = 0.01):
+    """``make_model`` of the residual probe: standardised, class-balanced L2 logistic regression."""
+    return lambda seed: make_pipeline(StandardScaler(),
+                                      LogisticRegression(C=C, class_weight="balanced", max_iter=2000))
+
+
+def layer_sweep_fit_predict(layer_X, layers, y: np.ndarray, groups: np.ndarray, make_model=probe_model(),
+                            n_inner: int = 3) -> FitPredict:
+    """Probe whose layer is chosen per outer fold by problem-grouped inner CV on the training rows only (so the
+    reported AUROC is not optimistic). ``layer_X(layer) -> (n, d)`` features for all rows. ``fit_predict.log``
+    gets per fit the chosen ``layer`` and every layer's pooled inner AUROC."""
+    from sklearn.metrics import roc_auc_score
+
+    def fit_predict(train_idx, test_idx, seed):
+        inner = list(StratifiedGroupKFold(n_inner, shuffle=True, random_state=seed)
+                     .split(train_idx, y[train_idx], groups[train_idx]))
+        scores = {}
+        for layer in layers:
+            X, p = layer_X(layer), np.full(len(train_idx), np.nan)
+            for tr, va in inner:
+                p[va] = make_model(seed).fit(X[train_idx[tr]], y[train_idx[tr]]).predict_proba(
+                    X[train_idx[va]])[:, 1]
+            scores[int(layer)] = float(roc_auc_score(y[train_idx], p))
+        best = max(scores, key=scores.get)
+        fit_predict.log.append({"layer": best, "inner_auroc": scores})
+        X = layer_X(best)
+        return make_model(seed).fit(X[train_idx], y[train_idx]).predict_proba(X[test_idx])[:, 1]
+
+    fit_predict.log = []
+    return fit_predict
+
+
+# --------------------------------------------------------------------------------------------
 # 5. Hybrid: out-of-fold GNN probability + CRV features
 # --------------------------------------------------------------------------------------------
 

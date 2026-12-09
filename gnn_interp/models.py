@@ -88,7 +88,7 @@ class GraphClassifier(nn.Module):
 
     def forward(self, data) -> torch.Tensor:
         h = self.encoder(data)
-        ei, w = data.edge_index, data.edge_weight
+        ei, w = data.edge_index.long(), data.edge_weight  # bundles keep int32 indices (``hint_graphs.unpack``)
         if self.training and self.edge_dropout > 0:
             ei, keep = dropout_edge(ei, p=self.edge_dropout)
             w = w[keep]

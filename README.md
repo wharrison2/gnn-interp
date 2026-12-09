@@ -20,6 +20,8 @@ Predict whether an arithmetic step written by Gemma 2 2B is correct, from its at
 - `study`: the main comparison: GNNs vs confidence, probe, text and CRV baselines, ablations and a
   medium+hard -> xhard transfer test, all on the same problem-grouped folds; `python -m gnn_interp.study --help`.
 - `jsonl`, `analysis`: interruption-safe jsonl files; text-only error analysis and trivial baselines.
+- `hint_tasks`: hint-study tasks for `study --task` (labels and rows from the manifest's `cls`/`split`; the
+  `test_no_hint` slice is never trained on), text-only shortcut baselines, the `hint_graphs` bundle adapter.
 
 ## Install
 ```
@@ -43,6 +45,8 @@ installed), `gpu` (CUDA device; skipped if unavailable). Tests need no network o
 !git clone https://github.com/wharrison2/gnn-interp && cd gnn-interp && pip install -r requirements.txt
 ```
 Then run from the repo root (`from gnn_interp import ...`).
+`notebooks/hint_study.ipynb`: the hint study on a `hint_graphs export` bundle copied from a bucket (paths in its
+config cell); results go back to the bucket.
 
 ## GPU VM (Google Cloud)
 `scripts/`: `create_vm.sh` (local; 1x L4 VM, needs `PROJECT`), `setup_vm.sh` (on the VM from the repo root; needs
@@ -53,3 +57,11 @@ Spot VMs (`SPOT=1 create_vm.sh`): a preempted VM stops with its disk; a Cloud Sc
 restarts it every 5 min, and `vm_startup.sh` re-enables swap and relaunches the interrupted step from
 `runs/.resume`. Steps resume from their jsonl rows (truncated last lines are dropped) and CV from finished folds.
 Delete with `delete_vm.sh` (removes the restart job first; otherwise it restarts a VM stopped on purpose).
+
+## GPU pod (RunPod)
+`scripts/runpod/pod.py` (laptop): `launch --name NAME [--auto-down] -- <command>` provisions an A100/H100 pod,
+runs `setup_pod.sh` at the pushed local HEAD, then `run_job.sh` (detached; syncs `runs/` to
+`$BUCKET/runs/NAME/`, writes status/synced markers, and with `--auto-down` deletes the pod after a verified final
+sync). Also `gpus`, `list`, `status`, `ssh`, `run`, `watch`, `down`. Credentials (`RUNPOD_API_KEY`, `HF_TOKEN`,
+`GCS_SA_KEY_FILE`, `BUCKET`) come from the environment or a `.env` found walking up from the current directory;
+see the docstrings. Billing runs while a pod exists: check `pod.py list`.
