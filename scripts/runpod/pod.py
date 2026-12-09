@@ -605,8 +605,8 @@ def watch(pod_id, job, a):
             print(f"pod {pod_id} is gone; bucket sync marker: {m or 'NOT FOUND (check the bucket)'}")
             return
         t = ssh_target(p)
-        r = ssh_run(t, a.key, f"cat {d}/status; echo; cat {d}/synced 2>/dev/null; echo; tail -n 1 {d}/job.log",
-                    capture=True, check=False) if t else None
+        r = ssh_run(t, a.key, f"echo $(cat {d}/status); echo $(cat {d}/synced 2>/dev/null); tail -n 1 {d}/job.log",
+                    capture=True, check=False) if t else None  # $(...) strips trailing newlines: one line each
         if not r or r.returncode:
             fails += 1
             print(f"[{time.strftime('%H:%M')}] ssh failed ({fails})", file=sys.stderr)
