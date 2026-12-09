@@ -79,17 +79,51 @@ def test_gcs_key_b64_checks_type(tmp_path, monkeypatch):
         pod.gcs_key_b64()
 
 
+def _run_secrets(tmp_path, script):
+    script = script.replace("/root/", f"{tmp_path}/")
+    subprocess.run(["bash", "-s"], input=script, text=True, check=True, capture_output=True)
+    return subprocess.run(["bash", "-c", f"set -a; . {tmp_path}/.pod.env; printf '%s|%s|%s|%s' \"$HF_TOKEN\" "
+                           "\"${BUCKET:-}\" \"$RUN_NAME\" \"${NO_BUCKET:-}\""],
+                          capture_output=True, text=True, check=True).stdout
+
+
 def test_secrets_script_roundtrip(tmp_path):
     """The script recreates the values exactly (quoting), via heredocs only (nothing on a command line)."""
     key_b64 = base64.b64encode(json.dumps({"type": "service_account", "k": "v" * 300}).encode()).decode()
-    script = pod.secrets_script("hf_a'b $c", "gs://bkt", "run-1", key_b64)
-    script = script.replace("/root/", f"{tmp_path}/")
-    subprocess.run(["bash", "-s"], input=script, text=True, check=True, capture_output=True)
-    env = subprocess.run(["bash", "-c", f"set -a; . {tmp_path}/.pod.env; printf '%s|%s|%s' \"$HF_TOKEN\" "
-                          "\"$BUCKET\" \"$RUN_NAME\""], capture_output=True, text=True, check=True).stdout
-    assert env == "hf_a'b $c|gs://bkt|run-1"
+    script = pod.secrets_script("hf_a'b $c", "run-1", "gs://bkt", key_b64)
+    assert _run_secrets(tmp_path, script) == "hf_a'b $c|gs://bkt|run-1|"
     assert json.loads((tmp_path / ".gcs_key.json").read_text())["k"] == "v" * 300
     assert oct((tmp_path / ".pod.env").stat().st_mode & 0o777) == "0o600"
+
+
+def test_secrets_script_no_bucket(tmp_path):
+    script = pod.secrets_script("hf_x", "run-2")
+    assert "gcs_key" not in script.replace("GOOGLE", "")
+    assert _run_secrets(tmp_path, script) == "hf_x||run-2|1"
+    assert not (tmp_path / ".gcs_key.json").exists()
+
+
+def test_parse_push(tmp_path):
+    f = tmp_path / "steps.jsonl"
+    f.write_text("{}\n")
+    assert pod.parse_push(f"{f}:runs/hint_steps.jsonl") == (f, f"{pod.POD_REPO}/runs/hint_steps.jsonl")
+    assert pod.parse_push(f"{f}:/tmp/x")[1] == "/tmp/x"
+    for bad in [str(f), f"{tmp_path}/missing:runs/x", f"{tmp_path}:runs/x"]:
+        with pytest.raises(SystemExit):
+            pod.parse_push(bad)
+
+
+def test_manifest_and_check_pulled(tmp_path):
+    man = pod.parse_manifest("12\t./hint_bundle/a.pt\n3\t./_jobs/j/status\nnoise\n5\t./x y.txt\n")
+    assert man == {"hint_bundle/a.pt": 12, "_jobs/j/status": 3, "x y.txt": 5}
+    (tmp_path / "hint_bundle").mkdir()
+    (tmp_path / "hint_bundle/a.pt").write_bytes(b"0" * 12)
+    (tmp_path / "x y.txt").write_bytes(b"0" * 4)
+    assert pod.check_pulled(tmp_path, man) == ["missing _jobs/j/status", "size x y.txt: local 4 != pod 5"]
+    cmd = pod.manifest_cmd(["hint_bundle"], text=True)
+    assert "-not -path '*/graphs/*'" in cmd and "find ./hint_bundle -type f" in cmd and "find ./_jobs" in cmd
+    assert "-name" not in pod.manifest_cmd(["hint_graphs"], text=False)
+    assert pod.norm_paths(["runs/hint_bundle", "x"]) == ["hint_bundle", "x"]
 
 
 def test_pod_body_has_no_secrets():
@@ -117,6 +151,19 @@ def test_cli_parsing():
     assert a.pod_id == "pod1" and a.command == ["bash", "-c", "a && b"] and not a.auto_down
     assert pod.main(["down", "p1", "p2"]).pod_ids == ["p1", "p2"]
     assert pod.main(["watch", "p1", "--job", "j", "--auto-down"]).auto_down
+    a = pod.main(["launch", "--name", "n", "--no-bucket", "--auto-down", "--pull", "/d", "--pull-graphs", "/g",
+                  "--push", "a:runs/a", "--push", "b:runs/b", "--", "true"])
+    assert a.no_bucket and a.pull == "/d" and a.pull_graphs == "/g" and a.push == ["a:runs/a", "b:runs/b"]
+    a = pod.main(["pull", "p1", "--dest", "/d", "--paths", "runs/hint_bundle", "--down"])
+    assert a.pull == "/d" and a.paths == ["runs/hint_bundle"] and a.down and a.pull_graphs is None
+    assert pod.main(["watch", "p1", "--job", "j", "--pull", "/d"]).pull == "/d"
+
+
+def test_no_bucket_auto_down_needs_pull():
+    with pytest.raises(SystemExit):
+        pod.check_job_args(pod.main(["launch", "--name", "n", "--auto-down", "--", "true"]), bucket=False)
+    pod.check_job_args(pod.main(["launch", "--name", "n", "--auto-down", "--pull", "/d", "--", "true"]), bucket=False)
+    pod.check_job_args(pod.main(["launch", "--name", "n", "--auto-down", "--", "true"]), bucket=True)
 
 
 @pytest.mark.parametrize("script", ["setup_pod.sh", "run_job.sh"])

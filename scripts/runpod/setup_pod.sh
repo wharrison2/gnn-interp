@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # One-time RunPod pod setup (run as root on the pod; pod.py launch streams it over ssh):
-# clone the repo at COMMIT and verify the checkout, install deps on the image's CUDA torch, gcloud + bucket
-# write check, model + transcoder download, fast tests. Writes /root/.setup_done (with the commit) on success.
-# Needs /root/.pod.env (HF_TOKEN, BUCKET, RUN_NAME; written by pod.py from the laptop .env) and
-# /root/.gcs_key.json (service-account key with write access to the bucket).
+# clone the repo at COMMIT and verify the checkout, install deps on the image's CUDA torch, rsync (for laptop
+# pulls), gcloud + bucket write check (bucket mode only), model + transcoder download, fast tests. Writes
+# /root/.setup_done (with the commit) on success. Needs /root/.pod.env (HF_TOKEN, RUN_NAME, and BUCKET or
+# NO_BUCKET=1; written by pod.py from the laptop .env). Bucket mode also needs /root/.gcs_key.json
+# (service-account key with write access to the bucket); without it (or with NO_BUCKET=1) gcloud is skipped.
 # Usage: bash setup_pod.sh COMMIT   (MODELS="repo ..." overrides the downloads; SKIP_TESTS=1 skips pytest)
 set -euo pipefail
 COMMIT=${1:?usage: setup_pod.sh FULL_COMMIT_SHA}
@@ -11,7 +12,8 @@ REPO_URL=${REPO_URL:-https://github.com/wharrison2/gnn-interp.git}
 DIR=${REPO_DIR:-/root/gnn-interp}
 MODELS=${MODELS:-google/gemma-2-2b google/gemma-2-2b-it mntss/gemma-scope-transcoders}  # ~10.5 + 5.3 + 4.0 GB
 set -a; . /root/.pod.env; set +a
-: "${HF_TOKEN:?}" "${BUCKET:?}" "${RUN_NAME:?}"
+[[ -f /root/.gcs_key.json ]] || NO_BUCKET=1
+: "${HF_TOKEN:?}" "${RUN_NAME:?}"
 export HF_HOME=/root/hf  # unconditionally: RunPod injects its own HF_HOME, which defeats ${HF_HOME:-...}
 echo "HF_HOME=$HF_HOME"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
@@ -30,16 +32,24 @@ head=$(git -C "$DIR" rev-parse HEAD)
 echo "checkout verified: $head (tree $(git -C "$DIR" rev-parse 'HEAD^{tree}'))"
 cd "$DIR"
 
-# gcloud, authenticated as the bucket-only service account; prove we can write where the runs will go.
-if ! command -v gcloud > /dev/null; then
-  curl -fsSL https://dl.google.com/dl/cloudsdk/channels/rapid/google-cloud-cli-linux-x86_64.tar.gz | tar -xz -C /opt
-  /opt/google-cloud-sdk/install.sh --quiet --usage-reporting=false --path-update=false > /dev/null
-  ln -sf /opt/google-cloud-sdk/bin/gcloud /usr/local/bin/gcloud
+command -v rsync > /dev/null || { apt-get update -qq && apt-get install -y -qq rsync; } \
+  || echo "WARNING: no rsync; laptop pulls fall back to tar over ssh"
+
+# Bucket mode: gcloud, authenticated as the bucket-only service account; prove we can write where runs will go.
+if [[ ${NO_BUCKET:-0} == 1 ]]; then
+  echo "no-bucket mode: skipping gcloud (outputs stay on the pod until pulled)"
+else
+  : "${BUCKET:?}"
+  if ! command -v gcloud > /dev/null; then
+    curl -fsSL https://dl.google.com/dl/cloudsdk/channels/rapid/google-cloud-cli-linux-x86_64.tar.gz | tar -xz -C /opt
+    /opt/google-cloud-sdk/install.sh --quiet --usage-reporting=false --path-update=false > /dev/null
+    ln -sf /opt/google-cloud-sdk/bin/gcloud /usr/local/bin/gcloud
+  fi
+  gcloud auth activate-service-account --key-file=/root/.gcs_key.json --quiet
+  probe="$BUCKET/runs/$RUN_NAME/_jobs/.write_probe"
+  date -u > /tmp/write_probe && gcloud storage cp -q /tmp/write_probe "$probe" && gcloud storage rm -q "$probe"
+  echo "bucket write ok: $BUCKET/runs/$RUN_NAME/"
 fi
-gcloud auth activate-service-account --key-file=/root/.gcs_key.json --quiet
-probe="$BUCKET/runs/$RUN_NAME/_jobs/.write_probe"
-date -u > /tmp/write_probe && gcloud storage cp -q /tmp/write_probe "$probe" && gcloud storage rm -q "$probe"
-echo "bucket write ok: $BUCKET/runs/$RUN_NAME/"
 
 # Python deps on the image's CUDA torch. A venv with system site-packages if python3 is the system
 # interpreter (as setup_vm.sh); if python3 is itself a venv, a nested venv would lose torch, so install into it.

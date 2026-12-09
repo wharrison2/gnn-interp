@@ -64,4 +64,7 @@ runs `setup_pod.sh` at the pushed local HEAD, then `run_job.sh` (detached; syncs
 `$BUCKET/runs/NAME/`, writes status/synced markers, and with `--auto-down` deletes the pod after a verified final
 sync). Also `gpus`, `list`, `status`, `ssh`, `run`, `watch`, `down`. Credentials (`RUNPOD_API_KEY`, `HF_TOKEN`,
 `GCS_SA_KEY_FILE`, `BUCKET`) come from the environment or a `.env` found walking up from the current directory;
-see the docstrings. Billing runs while a pod exists: check `pod.py list`.
+see the docstrings. Without a GCS key (or `--no-bucket`) nothing is synced: `--push LOCAL:POD_PATH` uploads
+inputs, `--pull DEST` copies text outputs + `runs/hint_bundle/` (`--pull-graphs DEST2`: `runs/hint_graphs/`) to
+the laptop when the job ends, verifies sizes, and only then `--auto-down` deletes the pod (`pod.py pull` retries).
+Billing runs while a pod exists: check `pod.py list`.

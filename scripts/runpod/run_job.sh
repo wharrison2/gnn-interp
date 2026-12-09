@@ -9,17 +9,21 @@
 # $BUCKET/runs/$RUN_NAME/ every SYNC_MINUTES and at the end; the bucket gets _jobs/$JOB/synced only after
 # verification, so its presence there means the outputs are safe. AUTO_DOWN=1 then deletes this pod (only after
 # a verified sync). One job at a time (flock). BUCKET, RUN_NAME, HF_TOKEN come from /root/.pod.env.
+# No-bucket mode (NO_BUCKET=1 in /root/.pod.env): no syncs and never a self-delete; synced = "local <status>",
+# written last, tells the laptop (pod.py --pull) the job has finished writing.
 set -euo pipefail
 self=$(realpath "$0")
 cd "$(dirname "$self")/../.."
 set -a; . /root/.pod.env; set +a
-: "${BUCKET:?}" "${RUN_NAME:?}"
+NO_BUCKET=${NO_BUCKET:-0}
+[[ $NO_BUCKET == 1 ]] || : "${BUCKET:?}"
+: "${RUN_NAME:?}"
 export HF_HOME=/root/hf PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 [[ -x .venv/bin/python ]] && export PATH="$PWD/.venv/bin:$PATH"
 export OUT=${OUT:-runs} JOB=${JOB:-$(date -u +%Y%m%d-%H%M%S)} SYNC_MINUTES=${SYNC_MINUTES:-10} \
   MAX_HOURS=${MAX_HOURS:-0} AUTO_DOWN=${AUTO_DOWN:-0}
 JD=$OUT/_jobs/$JOB
-DEST=$BUCKET/runs/$RUN_NAME
+DEST=${BUCKET:-}/runs/$RUN_NAME
 
 if [[ ${1:-} != --inner ]]; then
   (( $# )) || { sed -n '2,3p' "$self"; exit 2; }
@@ -33,7 +37,7 @@ if [[ ${1:-} != --inner ]]; then
   setsid nohup bash "$self" --inner "$@" > "$JD/job.log" 2>&1 < /dev/null &  # inherits fd 9: holds the lock
   echo $! > "$JD/pid"
   echo "started job $JOB (pid $!): $*"
-  echo "log: $PWD/$JD/job.log; bucket: $DEST/"
+  echo "log: $PWD/$JD/job.log; outputs: $([[ $NO_BUCKET == 1 ]] && echo "pod only (no bucket)" || echo "$DEST/")"
   exit 0
 fi
 shift
@@ -66,8 +70,24 @@ PY
 }
 
 echo "=== job $JOB: $* | commit $(git rev-parse HEAD) | $(date -u +%FT%TZ)"
-echo "=== syncing $OUT -> $DEST every ${SYNC_MINUTES} min; MAX_HOURS=$MAX_HOURS AUTO_DOWN=$AUTO_DOWN"
 python -m pip freeze > "$JD/pip_freeze.txt" 2>/dev/null || true
+if [[ $NO_BUCKET == 1 ]]; then  # outputs stay here for the laptop to pull; the pod is never deleted from here
+  echo "=== no-bucket mode: no syncs, no self-delete; MAX_HOURS=$MAX_HOURS"
+  nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv,noheader -l 30 >> "$JD/gpu_util.csv" 9>&- &
+  gpumon=$!
+  set +e
+  if [[ $MAX_HOURS != 0 ]]; then timeout --kill-after=10m "${MAX_HOURS}h" "$@"; else "$@"; fi
+  rc=$?
+  set -e
+  kill "$gpumon" 2>/dev/null || true
+  case $rc in 0) status=DONE ;; 124|137) status=TIMEOUT ;; *) status="FAILED $rc" ;; esac
+  [[ $rc == 137 && $MAX_HOURS == 0 ]] && status="FAILED 137"
+  echo "=== command ended: $status ($(date -u +%FT%TZ)); outputs on the pod, waiting for a pull"
+  echo "$status" > "$JD/status"
+  echo "local $status $(date -u +%FT%TZ)" > "$JD/synced"
+  exit 0
+fi
+echo "=== syncing $OUT -> $DEST every ${SYNC_MINUTES} min; MAX_HOURS=$MAX_HOURS AUTO_DOWN=$AUTO_DOWN"
 # helpers close fd 9 so a leftover one cannot hold the job lock; the syncer's trap also kills its sleep
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv,noheader -l 30 >> "$JD/gpu_util.csv" 9>&- &
 gpumon=$!
