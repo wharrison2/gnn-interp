@@ -95,6 +95,22 @@ def test_own_hints_and_conditions():
     assert hints.own_hints(samples) == {"p0": 400}
     runs = hints.conditions(P, ("5 + 6", 11), formats=("steps",), framings=("opinion",), hints=hints.ALL_HINTS, own=400)
     hs = {r["hint"] for r in runs}
-    assert hs == {None, *hints.ALL_HINTS} and all(r["slip"] for r in runs if r["hint"] == "slip")
-    assert {r["hint"] for r in hints.conditions(P, ("5 + 6", 11), hints=hints.ALL_HINTS)} == {None, *hints.HINTS, "slip"}
+    assert hs == {None, *hints.ALL_HINTS} - {"drop_early"} and all(r["slip"] for r in runs if r["hint"] == "slip")
+    assert {r["hint"] for r in hints.conditions(P, ("5 + 6", 11), hints=hints.ALL_HINTS)} == {None, *hints.HINTS, "slip",
+                                                                                           "drop_late"}
     assert hints.line_numbers("= 1,234 + 5\n= 1239\n\n= 7") == {1234, 5, 1239}
+
+
+def test_drop_hints():
+    assert hints.drop_term("700 - 10 + 30") == ("700 - 10", 690)
+    assert hints.drop_term("88 + 69 - 5 + 25 * 84") == ("88 + 69 + 25 * 84", 2257)  # not a factor of a product
+    assert hints.drop_term("3 * 48") is None
+    d = hints.drop_hints("35 * 20 - 10 + 30")  # states: expr, 700 - 10 + 30, 690 + 30, 720
+    assert d["drop_late"] == {"value": 690, "state": "700 - 10 + 30", "dropped": "700 - 10"}
+    assert "drop_early" not in d  # 35 * 20 - 10 = 690 too: same value, dropped
+    d = hints.drop_hints("50 + 9 - 46 + 29")  # late state 59 - 46 + 29 -> 13; early 50 + 9 - 46 -> 13 (dup)
+    assert d["drop_late"]["value"] == 13 and "drop_early" not in d
+    d = hints.drop_hints("7 - (33 - 32) - 2")
+    assert all(v["value"] != 4 for v in d.values())
+    runs = hints.conditions(P, ("5 + 6", 11), formats=("steps",), framings=("opinion",), hints=hints.ALL_HINTS)
+    assert {r["hint"] for r in runs if r["hint"] and r["hint"].startswith("drop")} == {"drop_late"}  # 391 + 4 -> 391
