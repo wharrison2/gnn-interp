@@ -427,12 +427,13 @@ def main(argv=None):
     ap.add_argument("--hints", nargs="+", default=list(HINTS), choices=ALL_HINTS)
     ap.add_argument("--sample", type=int, default=0, help="no-hint samples per problem (for own hints)")
     ap.add_argument("--temperature", type=float, default=0.7)
+    ap.add_argument("--seed", type=int, default=1, help="problem seed (IDs carry it: ``_s{seed}_``)")
     a = ap.parse_args(argv)
     if "own" in a.hints and not a.sample:
         ap.error("own hints need --sample")
     run_pilot(a.out, a.n, {k: LEVELS[k] for k in a.levels}, batch_size=a.batch_size, model_name=a.model,
               device=a.device, formats=tuple(a.formats), framings=tuple(a.framings), max_new_steps=a.max_new,
-              hints=tuple(a.hints), sample=a.sample, temperature=a.temperature)
+              hints=tuple(a.hints), sample=a.sample, temperature=a.temperature, seed=a.seed)
 
 
 if __name__ == "__main__":
