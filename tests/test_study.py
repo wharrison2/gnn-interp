@@ -47,7 +47,7 @@ def test_run_study_end_to_end_and_resume(tmp_path, fetch):
     sd = make_study()
     cfg = TrainConfig(max_epochs=3, patience=2)
     crv_X = study.crv_matrix(sd.data, tmp_path / "crv.npy")
-    methods = list(study.MAIN + study.ABLATED)
+    methods = list(study.MAIN + study.ABLATED + study.VARIANTS)
     run = lambda: study.run_study(sd, tmp_path / "out", methods, range(1), range(1), cfg, fetch, crv_X,  # noqa: E731
                                   n_folds=2, do_transfer=True, n_model_layers=N_LAYERS, max_pos=MAX_POS)
     s = run()

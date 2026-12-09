@@ -85,3 +85,22 @@ def test_forward_on_device(dataset, model_kwargs, device, conv):
     m = build(model_kwargs, conv).to(device).eval()
     out = m(Batch.from_data_list(dataset[:4]).to(device))
     assert out.device.type == device.type and torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize("n_conv", [1, 3])
+def test_depth(dataset, model_kwargs, n_conv):
+    m = build(model_kwargs, "graphconv", n_conv=n_conv).eval()
+    assert len(m.convs) == n_conv and m(Batch.from_data_list(dataset[:3])).shape == (3,)
+
+
+def test_virtual_node(dataset, model_kwargs):
+    """Every parameter gets a gradient; batched = single-graph outputs (the virtual node stays per graph)."""
+    m = build(model_kwargs, "graphconv", virtual_node=True, dropout=0.0, edge_dropout=0.0)
+    batch = Batch.from_data_list(dataset[:5])
+    m.train()(batch).sum().backward()
+    for name, p in m.named_parameters():
+        assert p.grad is not None and p.grad.abs().sum() > 0, name
+    m.eval()
+    assert torch.allclose(m(batch), torch.cat([m(d) for d in dataset[:5]]), atol=1e-4)
+    with pytest.raises(AssertionError):
+        build(model_kwargs, "graphconv", virtual_node=True, n_conv=1)

@@ -166,6 +166,15 @@ def test_ablations(dataset, mode):
         assert n_logit > 0 and (a.node_type != LOGIT).all() and a.num_nodes == d.num_nodes - n_logit
         keep = d.node_type[d.edge_index[0]].ne(LOGIT) & d.node_type[d.edge_index[1]].ne(LOGIT)
         assert a.num_edges == keep.sum() and a.anchor_index.tolist() == [0]
+    elif mode == "drop_influence":
+        changed = torch.zeros_like(d.x, dtype=torch.bool)
+        for typ, col in gd.INFLUENCE.items():
+            assert (a.x[d.node_type == typ, col] == 0).all()
+            changed[d.node_type == typ, col] = True
+        assert torch.equal(a.x[~changed], d.x[~changed]) and a.edge_index is d.edge_index
+    elif mode == "drop_position":
+        assert (a.layer_idx == 0).all() and (a.pos_idx == 0).all() and d.layer_idx.any() and d.pos_idx.any()
+        assert torch.equal(a.x, d.x) and torch.equal(a.node_type, d.node_type)
     else:
         assert a.num_edges == 2 * d.num_edges
         assert torch.equal(a.edge_index[:, d.num_edges:], d.edge_index.flip(0))

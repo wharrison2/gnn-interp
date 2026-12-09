@@ -61,13 +61,16 @@ class GraphClassifier(nn.Module):
     Each layer: conv -> LayerNorm -> ReLU -> dropout (``sgc``: conv only). ``readout`` is the
     top-1 logit node ("anchor"), mean, max, the concatenation of all three ("all"), or of mean and max
     ("pool", for graphs without logit nodes: ``graph_data.ablate(d, "drop_logits")``).
+    ``virtual_node``: one extra state per graph, added to every node before each conv and updated between
+    convs from the mean of the node states (an MLP, residual), so information crosses the graph in one hop.
     """
 
     def __init__(self, type_dims: list[int], conv: str = "graphconv", hidden: int = 32, n_conv: int = 2,
                  dropout: float = 0.2, edge_dropout: float = 0.1, readout: str = "all",
-                 n_model_layers: int = 26, max_pos: int = 64):
+                 n_model_layers: int = 26, max_pos: int = 64, virtual_node: bool = False):
         super().__init__()
         assert conv in CONVS and readout in READOUTS, (conv, readout)
+        assert not (virtual_node and n_conv < 2), "a virtual node needs n_conv >= 2 to pass anything on"
         self.kind, self.readout, self.edge_dropout = conv, readout, edge_dropout
         self.gap_scale = 1.0 / (n_model_layers + 1)
         self.encoder = NodeEncoder(type_dims, hidden, n_model_layers, max_pos)
@@ -75,6 +78,10 @@ class GraphClassifier(nn.Module):
         self.post = nn.ModuleList(
             nn.Identity() if conv == "sgc" else
             nn.Sequential(nn.LayerNorm(hidden), nn.ReLU(), nn.Dropout(dropout)) for _ in range(n_conv))
+        self.vn_init = nn.Parameter(torch.zeros(hidden)) if virtual_node else None
+        self.vn_mlps = nn.ModuleList(
+            nn.Sequential(nn.Linear(hidden, hidden), nn.LayerNorm(hidden), nn.ReLU()) for _ in range(n_conv - 1)
+        ) if virtual_node else None
         out = hidden * {"all": 3, "pool": 2}.get(readout, 1)
         self.head = nn.Sequential(nn.LayerNorm(out), nn.Linear(out, 1))
 
@@ -92,10 +99,15 @@ class GraphClassifier(nn.Module):
         if self.training and self.edge_dropout > 0:
             ei, keep = dropout_edge(ei, p=self.edge_dropout)
             w = w[keep]
-        for conv, post in zip(self.convs, self.post):
-            h = post(self._conv(conv, h, ei, w, data))
-
         batch = data.batch if data.batch is not None else h.new_zeros(h.shape[0], dtype=torch.long)
+        vn = None if self.vn_init is None else self.vn_init.expand(data.anchor_index.numel(), -1)  # one per graph
+        for i, (conv, post) in enumerate(zip(self.convs, self.post)):
+            if vn is not None:
+                h = h + vn[batch]
+            h = post(self._conv(conv, h, ei, w, data))
+            if vn is not None and i < len(self.convs) - 1:
+                vn = vn + self.vn_mlps[i](global_mean_pool(h, batch, size=vn.shape[0]))
+
         pooled = {"anchor": lambda: h[data.anchor_index],
                   "mean": lambda: global_mean_pool(h, batch),
                   "max": lambda: global_max_pool(h, batch)}

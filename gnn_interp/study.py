@@ -19,7 +19,9 @@ Each method is a ``train.FitPredict``; ``train.grouped_cv`` runs them all on the
     stack       conf_min+graphconv: logistic regression on both out-of-fold scores (does the graph add
                 anything to confidence?; mildly optimistic, see ``baselines.hybrid_baseline``)
     ablations   graphconv with shuffled edges, without decoder PCA, with random decoder directions, without
-                logit nodes, and trained on shuffled labels (a sanity check: AUROC ~0.5)
+                logit nodes, without influence columns, without layer/position embeddings, and trained on
+                shuffled labels (a sanity check: AUROC ~0.5)
+    variants    graphconv with 1, 3 or 4 conv layers (default 2), with a virtual node; opt-in (``--methods``)
 
 ``--transfer`` also trains on medium + hard and tests on xhard. Each method's folds are checkpointed in
 ``cv/<method>-<config hash>.jsonl`` (with each GNN fit's epochs, best validation score and train AUROC), so a
@@ -58,13 +60,14 @@ UNCERTAIN = (0.3, 0.9)  # p_min band where confidence alone is ambiguous
 MAIN = ("conf_final", "conf_min", "operands", "probe", "graph_size", "crv", "crv_rf", "crv_lr", "crv_no_logit",
         "graphconv", "deepsets", "conf_min+graphconv")
 ABLATED = ("graphconv_shuffled_edges", "graphconv_no_pca", "graphconv_random_pca", "graphconv_no_logits",
-           "graphconv_shuffled_labels")
+           "graphconv_no_influence", "graphconv_no_position", "graphconv_shuffled_labels")
+VARIANTS = ("graphconv_conv1", "graphconv_conv3", "graphconv_conv4", "graphconv_vn")  # not run by default
 TRANSFER = ("conf_final", "conf_min", "operands", "probe", "crv", "graphconv", "deepsets")
 CONCAT_LAYERS = (6, 12, 18, 24)
 HINT_MAIN = ("conf_final", "conf_min", "operands", "probe", "probe_sweep", "probe_concat", "graph_size", "crv",
              "crv_rf", "crv_lr", "crv_no_logit", *hint_tasks.SHORTCUTS, "metadata", "graphconv", "deepsets",
              "conf_min+graphconv")
-GNNS = ("graphconv", "deepsets", *ABLATED)
+GNNS = ("graphconv", "deepsets", *ABLATED, *VARIANTS)
 
 
 @dataclass
@@ -211,10 +214,11 @@ def _with_y(d, y: int):
 
 def gnn_method(sd: StudyData, conv: str, cfg: TrainConfig, fetch, n_model_layers: int = 26, max_pos: int = 64,
                pca: str | None = "fit", ablation: str | None = None, shuffle_labels: bool = False,
-               val_frac: float = 0.15):
+               val_frac: float = 0.15, **model_kw):
     """``train.gnn_fit_predict`` over the study rows. ``pca``: "fit" (decoder PCA per fold), "random" (random
     directions) or None (columns left at zero). ``ablation``: a ``graph_data.ablate`` mode for every graph
-    ("drop_logits" switches the readout to mean + max). ``shuffle_labels``: train on permuted labels."""
+    ("drop_logits" switches the readout to mean + max). ``shuffle_labels``: train on permuted labels.
+    ``model_kw``: extra ``GraphClassifier`` arguments (``n_conv``, ``virtual_node``)."""
     data = sd.data
     if ablation:
         data = [graph_data.ablate(d, ablation, seed=i) for i, d in enumerate(data)]
@@ -222,7 +226,7 @@ def gnn_method(sd: StudyData, conv: str, cfg: TrainConfig, fetch, n_model_layers
         perm = np.random.default_rng(0).permutation(len(data))
         data = [_with_y(d, sd.y[j]) for d, j in zip(data, perm)]
     kwargs = dict(type_dims=graph_data.type_dims(N_PCA), conv=conv, n_model_layers=n_model_layers, max_pos=max_pos,
-                  readout="pool" if ablation == "drop_logits" else "all")
+                  readout="pool" if ablation == "drop_logits" else "all", **model_kw)
     decoder_pca = None if pca is None else graph_data.DecoderPCA(N_PCA, random_baseline=pca == "random")
     return gnn_fit_predict(data, kwargs, cfg, val_frac, pca=decoder_pca, fetch=fetch if decoder_pca else None)
 
@@ -259,7 +263,11 @@ def method_specs(sd: StudyData, cfg: TrainConfig, fetch, crv_X: np.ndarray, n_mo
         "graphconv_no_pca": (g("graphconv", pca=None), gnn),
         "graphconv_random_pca": (g("graphconv", pca="random"), gnn),
         "graphconv_no_logits": (g("graphconv", ablation="drop_logits"), gnn),
+        "graphconv_no_influence": (g("graphconv", ablation="drop_influence"), gnn),
+        "graphconv_no_position": (g("graphconv", ablation="drop_position"), gnn),
         "graphconv_shuffled_labels": (g("graphconv", shuffle_labels=True), gnn),
+        **{f"graphconv_conv{k}": (g("graphconv", n_conv=k), gnn) for k in (1, 3, 4)},
+        "graphconv_vn": (g("graphconv", virtual_node=True), gnn),
     }
     if all(hasattr(d, "line") for d in sd.data):
         specs["operands"] = (lambda: baselines.operand_baseline(sd.data), {})
@@ -486,7 +494,7 @@ def main(argv=None):
     ap.add_argument("--task", default="error", choices=["error", *hint_tasks.TASKS])
     ap.add_argument("--anchor", default="final", choices=["final", "min"])
     ap.add_argument("--methods", nargs="+", help=f"default: {' '.join(MAIN + ABLATED)}; hint tasks: "
-                                                 f"{' '.join(HINT_MAIN)}")
+                                                 f"{' '.join(HINT_MAIN)}; opt-in: {' '.join(VARIANTS)}")
     ap.add_argument("--no-ablations", action="store_true")
     ap.add_argument("--transfer", action="store_true", help="also train on medium+hard, test on xhard")
     ap.add_argument("--seeds", type=int, help="fold seeds (default 5; hint tasks 1)")

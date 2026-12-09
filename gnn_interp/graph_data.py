@@ -280,17 +280,28 @@ class FeatureNormalizer:
         return out
 
 
-ABLATIONS = ("shuffle_edges", "binarize", "drop_errors", "drop_logits", "bidirectional")
+ABLATIONS = ("shuffle_edges", "binarize", "drop_errors", "drop_logits", "bidirectional", "drop_influence",
+             "drop_position")
+INFLUENCE = {FEATURE: 1, ERROR: 0, TOKEN: 0}  # node type -> its influence column in ``x``
 
 
 def ablate(data: Data, mode: str, seed: int = 0) -> Data:
-    """Structural ablation of one graph (see ``ABLATIONS``); a shallow copy whose changed tensors are new.
+    """Ablation of one graph (see ``ABLATIONS``); a shallow copy whose changed tensors are new.
 
     ``drop_logits`` removes the logit nodes and their edges, i.e. the model's confidence in the written token;
     the anchor then points at node 0, so use a readout without it (``GraphClassifier(readout="pool")``).
+    ``drop_influence`` zeroes the influence columns (influence is weighted by the logit probabilities, so it can
+    carry the model's confidence to every node). ``drop_position`` sets every ``layer_idx``/``pos_idx`` to 0, so
+    the layer and position embeddings are constant (node types still differ).
     """
     d = copy.copy(data)
-    if mode == "shuffle_edges":  # keep sources and weights, randomise targets
+    if mode == "drop_influence":
+        d.x = data.x.clone()
+        for typ, col in INFLUENCE.items():
+            d.x[d.node_type == typ, col] = 0.0
+    elif mode == "drop_position":
+        d.layer_idx, d.pos_idx = torch.zeros_like(data.layer_idx), torch.zeros_like(data.pos_idx)
+    elif mode == "shuffle_edges":  # keep sources and weights, randomise targets
         g = torch.Generator().manual_seed(seed)
         d.edge_index = torch.stack([d.edge_index[0], torch.randint(d.num_nodes, (d.num_edges,), generator=g)])
     elif mode == "binarize":
