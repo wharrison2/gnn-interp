@@ -41,7 +41,7 @@ if [[ ${NO_BUCKET:-0} == 1 ]]; then
 else
   : "${BUCKET:?}"
   if ! command -v gcloud > /dev/null; then
-    curl -fsSL https://dl.google.com/dl/cloudsdk/channels/rapid/google-cloud-cli-linux-x86_64.tar.gz | tar -xz -C /opt
+    curl -fsSL https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-linux-x86_64.tar.gz | tar -xz -C /opt
     /opt/google-cloud-sdk/install.sh --quiet --usage-reporting=false --path-update=false > /dev/null
     ln -sf /opt/google-cloud-sdk/bin/gcloud /usr/local/bin/gcloud
   fi
