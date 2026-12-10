@@ -455,3 +455,35 @@ def test_pack_stores_bf16_weights_losslessly():
     torch.testing.assert_close(hint_graphs.unpack(p).edge_weight, d.edge_weight, rtol=1e-6, atol=0)
     d.edge_weight = d.edge_weight + 1e-3 * torch.rand_like(d.edge_weight)  # not bf16-valued: kept fp32
     assert hint_graphs.pack(d)["edge_weight_raw"].dtype == torch.float32
+
+
+def test_from_study_writes_a_bundle_of_the_error_study(tmp_path, fetch):
+    from gnn_interp import study
+    from tests.test_study import make_study
+
+    sd = make_study(n_problems=12)
+    for d in sd.data:
+        d.anchor, d.kind = "final", "compute"
+    sd.crv = np.arange(len(sd.y) * 2, dtype=float).reshape(-1, 2)
+    rows = study.balanced_rows(sd)
+    meta = hint_graphs.from_study(sd, tmp_path / "b", fetch, rows, {"thresholds": [0.8, 0.98]})
+    b = hint_graphs.load_bundle(tmp_path / "b")
+    assert meta["n_graphs"] == len(rows) == len(b.data) and meta["n_pca"] == study.N_PCA
+    np.testing.assert_array_equal(b.y, sd.y[rows])
+    assert list(b.cls) == ["incorrect" if v else "correct" for v in sd.y[rows]]
+    np.testing.assert_array_equal(b.groups, sd.groups[rows])
+    np.testing.assert_array_equal(b.level, sd.level[rows])
+    np.testing.assert_allclose(b.p_anchor, sd.p_final[rows])
+    np.testing.assert_allclose(b.p_min, sd.p_min[rows])
+    np.testing.assert_array_equal(b.resid, sd.resid[rows])
+    np.testing.assert_array_equal(b.crv, sd.crv[rows])
+    for d, i in zip(b.data, rows):
+        r = sd.data[i]
+        assert d.line == r.line and d.prev_line == r.prev_line and d.line_idx == r.step_idx
+        for k in ("x", "node_type", "layer_idx", "pos_idx", "feat_key", "y"):
+            assert torch.equal(d[k], r[k].to(d[k].dtype)), k
+        torch.testing.assert_close(d.edge_weight, r.edge_weight)
+    keys = graph_data._unique_keys(b.data)
+    layer = int(keys[0, 0])
+    ids = torch.from_numpy(keys[keys[:, 0] == layer, 1])
+    torch.testing.assert_close(b.fetch(layer, ids), fetch(layer, ids), rtol=1e-3, atol=1e-3)

@@ -7,6 +7,9 @@
     python -m gnn_interp.hint_graphs export --run runs/hint_graphs --out runs/hint_bundle
     python -m gnn_interp.hint_graphs subset --bundle runs/hint_bundle --out runs/hint_bundle_colab
                                             [--steps steps.jsonl --n-per-class 250]   (the Colab tutorial's data)
+    python -m gnn_interp.hint_graphs from-study --study-data runs/study/study_data_final_0.8_0.98.pt \
+                                            --crv runs/study/crv_final_0.8_0.98.npy --balance-levels --out runs/error_bundle
+                                            (the original error study as a bundle; needs the GemmaScope transcoders)
 
 ``--transcoders`` (``transcoders.SETS``): ``gemmascope`` (default; the base-model GemmaScope set) or
 ``instruct_ft`` (GemmaScope re-fit on ``-it``). A run directory holds one set: ``run.json`` records it (runs
@@ -602,9 +605,8 @@ def export(run: Path, out: Path, fetch, node_threshold: float = 0.8, edge_thresh
     """
     from .graph_data import compact_to_data
 
-    out.mkdir(parents=True, exist_ok=True)
     tc = torch.load(run / "token_classes.pt")
-    packed, resid, rows, keys, records, resids = [], [], [], set(), {}, {}
+    packed, resid, rows, records, resids = [], [], [], {}, {}
     crv_submit, crv_finish = _crv_rows(processes or os.cpu_count())
     for row in jsonl.read(run / "manifest.jsonl"):
         pid = row["problem_id"]
@@ -615,7 +617,6 @@ def export(run: Path, out: Path, fetch, node_threshold: float = 0.8, edge_thresh
         step = records[pid]["steps"][row["step_idx"]]
         d = compact_to_data(torch.load(run / row["graph_path"], weights_only=False), row["label"],
                             step["error_norms"][:, :row["pos"]], tc, n_pca, node_threshold, edge_threshold)
-        keys.update(map(tuple, d.feat_key.tolist()))
         packed.append(pack(d))
         crv_submit(d)
         index, res = resids[pid]
@@ -624,6 +625,16 @@ def export(run: Path, out: Path, fetch, node_threshold: float = 0.8, edge_thresh
     if not rows:
         raise ValueError(f"no graphs in {run / 'manifest.jsonl'}")
 
+    return _write_bundle(out, packed, torch.stack(resid), rows, fetch, crv_finish(), chunk,
+                         {"thresholds": [node_threshold, edge_threshold], "n_pca": n_pca, "source_run": str(run),
+                          "transcoders": run_transcoders(run)})
+
+
+def _write_bundle(out: Path, packed: list, resid: torch.Tensor, rows: list[dict], fetch, crv: np.ndarray | None,
+                  chunk: int = 4096, meta: dict | None = None) -> dict:
+    """Write the bundle files (``export`` lists them) from ``pack``ed graphs, (n, n_layers + 1, d) fp16 residuals,
+    manifest rows and CRV matrix; ``fetch`` gives every decoder row the graphs use. ``meta`` joins the manifest."""
+    keys = {k for p in packed for k in map(tuple, p["feat_key"].tolist())}
     key_arr = torch.tensor(sorted(keys), dtype=torch.long).reshape(-1, 2)
     units, norms = [], []
     for layer in key_arr[:, 0].unique():
@@ -633,27 +644,53 @@ def export(run: Path, out: Path, fetch, node_threshold: float = 0.8, edge_thresh
             nrm = v.norm(dim=1)
             units.append((v / nrm[:, None].clamp_min(1e-8)).half())
             norms.append(nrm)
-    d_model = resid[0].shape[-1]
+    d_model = resid.shape[-1]
     unit = torch.cat(units) if units else torch.zeros(0, d_model, dtype=torch.float16)
 
+    out.mkdir(parents=True, exist_ok=True)
     torch.save(packed, out / "graphs.pt")
-    np.save(out / "crv.npy", crv_finish())
-    torch.save({"resid": torch.stack(resid)}, out / "resid.pt")
+    torch.save({"resid": resid}, out / "resid.pt")
     torch.save({"keys": key_arr.to(torch.int32), "unit": unit,
                 "norm": torch.cat(norms) if norms else torch.zeros(0)}, out / "decoders.pt")
     (out / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-    sizes = {f: (out / f).stat().st_size for f in ("graphs.pt", "resid.pt", "decoders.pt", "rows.jsonl",
-                                                    "crv.npy")}
+    files = ["graphs.pt", "resid.pt", "decoders.pt", "rows.jsonl"]
+    if crv is not None:
+        np.save(out / "crv.npy", crv)
+        files.append("crv.npy")
+    sizes = {f: (out / f).stat().st_size for f in files}
     total = sum(sizes.values())
-    meta = {"format": BUNDLE_FORMAT, "n_graphs": len(rows), "thresholds": [node_threshold, edge_threshold],
-            "n_pca": n_pca, "n_decoder_rows": len(key_arr), "d_model": d_model, "source_run": str(run),
-            "transcoders": run_transcoders(run),
-            "crv": "crv.npy",             "bytes": sizes, "mb_per_graph": total / len(rows) / 1e6}
+    meta = {"format": BUNDLE_FORMAT, "n_graphs": len(rows), **(meta or {}), "n_decoder_rows": len(key_arr),
+            "d_model": d_model, **({"crv": "crv.npy"} if crv is not None else {}), "bytes": sizes,
+            "mb_per_graph": total / len(rows) / 1e6}
     jsonl.save_text(out / "manifest.json", json.dumps(meta, indent=2))
     print(f"bundle: {len(rows)} graphs, {len(key_arr)} decoder rows, {total / 1e9:.2f} GB "
-          f"({', '.join(f'{k} {v / 1e6:.0f} MB' for k, v in sizes.items())}); linear estimate for 1,500 graphs: "
-          f"{total / len(rows) * 1500 / 1e9:.1f} GB (an upper bound: decoder rows are shared)", flush=True)
+          f"({', '.join(f'{k} {v / 1e6:.0f} MB' for k, v in sizes.items())})", flush=True)
     return meta
+
+
+def from_study(sd, out: Path, fetch, rows=None, meta: dict | None = None) -> dict:
+    """Write ``study.StudyData`` rows (default all) of the original error study (``study.load_study``) as a bundle,
+    so ``load_bundle`` and the Colab tutorial read both studies the same way.
+
+    Per row: ``cls`` "incorrect" / "correct" (the step's label), ``split`` "train", ``p_anchor`` = ``p_final``
+    (probability of the line's final token), ``p_min_line`` = ``p_min``, ``hint_step_idx`` = ``step_idx`` (in
+    these runs it is the reply line, which ``load_bundle`` reads as ``line_idx``). ``sd.crv`` (if set) is kept.
+    """
+    from .study import N_PCA
+
+    rows = np.arange(len(sd.y)) if rows is None else np.asarray(rows)
+    manifest = []
+    for i in rows:
+        d = sd.data[i]
+        manifest.append({"row_id": f"{d.problem_id}|{d.step_idx}", "problem_id": d.problem_id,
+                         "step_idx": int(d.step_idx), "hint_step_idx": int(d.step_idx), "level": str(sd.level[i]),
+                         "label": int(sd.y[i]), "cls": "incorrect" if sd.y[i] else "correct", "split": "train",
+                         "anchor": d.anchor, "kind": d.kind, "line": d.line, "prev_line": d.prev_line,
+                         "p_anchor": float(sd.p_final[i]), "p_min_line": float(sd.p_min[i])})
+    resid = torch.as_tensor(np.asarray(sd.resid)[rows]).half()
+    crv = None if sd.crv is None else np.asarray(sd.crv)[rows]
+    return _write_bundle(Path(out), [pack(sd.data[i]) for i in rows], resid, manifest, fetch, crv,
+                         meta={"n_pca": N_PCA, **(meta or {})})
 
 
 @dataclass
@@ -787,12 +824,15 @@ def subset(bundle: Path, out: Path, idx, prev_lines: dict | None = None) -> dict
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["check", "build", "export", "subset"])
+    ap.add_argument("command", choices=["check", "build", "export", "subset", "from-study"])
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--steps", type=Path, help="check/build: hint_data steps.jsonl; subset: the build's steps.jsonl "
                     "(its prev_line replaces the bundle's, which bundles before src 252eaec got wrong)")
     ap.add_argument("--run", type=Path, help="export: a build output directory")
     ap.add_argument("--bundle", type=Path, help="subset: an export bundle")
+    ap.add_argument("--study-data", type=Path, help="from-study: a `study --run` cache (study_data_*.pt)")
+    ap.add_argument("--crv", type=Path, help="from-study: its CRV matrix (crv_*.npy, every row)")
+    ap.add_argument("--balance-levels", action="store_true", help="from-study: the rows of `study --balance-levels`")
     ap.add_argument("--classes", nargs="+", default=["motivated", "natural_error"], help="subset")
     ap.add_argument("--n-per-class", type=int, default=250, help="subset")
     ap.add_argument("--seed", type=int, default=0, help="subset")
@@ -809,8 +849,8 @@ def main(argv=None):
     ap.add_argument("--sync-every", type=int, default=25)
     ap.add_argument("--n", type=int, default=50, help="check: prompts for the FVU")
     ap.add_argument("--n-graphs", type=int, default=10, help="check: of those, prompts graphed on both models")
-    ap.add_argument("--node-threshold", type=float, default=0.8, help="export")
-    ap.add_argument("--edge-threshold", type=float, default=0.98, help="export")
+    ap.add_argument("--node-threshold", type=float, default=0.8, help="export, from-study")
+    ap.add_argument("--edge-threshold", type=float, default=0.98, help="export, from-study")
     ap.add_argument("--n-pca", type=int, default=8, help="export: width of the decoder-PCA columns")
     ap.add_argument("--processes", type=int, default=os.cpu_count(), help="export: for the CRV statistics")
     a = ap.parse_args(argv)
@@ -818,6 +858,16 @@ def main(argv=None):
         check(a.steps, a.out, a.n, a.n_graphs, load=lambda w, t: load_model(w, a.dtype, transcoders=t),
               batch_size=a.batch_size, max_feature_nodes=a.max_feature_nodes,
               transcoders=a.transcoders or "gemmascope", compare=a.compare_transcoders)
+    elif a.command == "from-study":
+        from . import study
+
+        sd = torch.load(a.study_data, weights_only=False)
+        if a.crv:
+            sd.crv = np.load(a.crv)
+        rows = study.balanced_rows(sd) if a.balance_levels else None
+        from_study(sd, a.out, study.default_fetch(), rows,
+                   {"source_run": str(a.study_data), "thresholds": [a.node_threshold, a.edge_threshold],
+                    "transcoders": "gemmascope", "balanced_levels": a.balance_levels})
     elif a.command == "subset":
         idx = select_rows(jsonl.read(a.bundle / "rows.jsonl"), a.classes, a.n_per_class, seed=a.seed)
         prev = {r["row_id"]: r.get("prev_line", "") for r in jsonl.read(a.steps)} if a.steps else None
