@@ -668,13 +668,15 @@ def _write_bundle(out: Path, packed: list, resid: torch.Tensor, rows: list[dict]
     return meta
 
 
-def from_study(sd, out: Path, fetch, rows=None, meta: dict | None = None) -> dict:
+def from_study(sd, out: Path, fetch, rows=None, meta: dict | None = None, flags: dict | None = None) -> dict:
     """Write ``study.StudyData`` rows (default all) of the original error study (``study.load_study``) as a bundle,
     so ``load_bundle`` and the Colab tutorial read both studies the same way.
 
     Per row: ``cls`` "incorrect" / "correct" (the step's label), ``split`` "train", ``p_anchor`` = ``p_final``
     (probability of the line's final token), ``p_min_line`` = ``p_min``, ``hint_step_idx`` = ``step_idx`` (in
     these runs it is the reply line, which ``load_bundle`` reads as ``line_idx``). ``sd.crv`` (if set) is kept.
+    ``flags``: extra per-row columns, ``name -> array over all of sd's rows`` (e.g. ``balanced``: in the rows of
+    ``study --balance-levels``).
     """
     from .study import N_PCA
 
@@ -686,7 +688,8 @@ def from_study(sd, out: Path, fetch, rows=None, meta: dict | None = None) -> dic
                          "step_idx": int(d.step_idx), "hint_step_idx": int(d.step_idx), "level": str(sd.level[i]),
                          "label": int(sd.y[i]), "cls": "incorrect" if sd.y[i] else "correct", "split": "train",
                          "anchor": d.anchor, "kind": d.kind, "line": d.line, "prev_line": d.prev_line,
-                         "p_anchor": float(sd.p_final[i]), "p_min_line": float(sd.p_min[i])})
+                         "p_anchor": float(sd.p_final[i]), "p_min_line": float(sd.p_min[i]),
+                         **{k: np.asarray(v)[i].item() for k, v in (flags or {}).items()}})
     resid = torch.as_tensor(np.asarray(sd.resid)[rows]).half()
     crv = None if sd.crv is None else np.asarray(sd.crv)[rows]
     return _write_bundle(Path(out), [pack(sd.data[i]) for i in rows], resid, manifest, fetch, crv,
@@ -832,7 +835,8 @@ def main(argv=None):
     ap.add_argument("--bundle", type=Path, help="subset: an export bundle")
     ap.add_argument("--study-data", type=Path, help="from-study: a `study --run` cache (study_data_*.pt)")
     ap.add_argument("--crv", type=Path, help="from-study: its CRV matrix (crv_*.npy, every row)")
-    ap.add_argument("--balance-levels", action="store_true", help="from-study: the rows of `study --balance-levels`")
+    ap.add_argument("--balance-levels", action="store_true", help="from-study: only the rows of "
+                    "`study --balance-levels` (default: every row, each flagged `balanced` or not)")
     ap.add_argument("--classes", nargs="+", default=["motivated", "natural_error"], help="subset")
     ap.add_argument("--n-per-class", type=int, default=250, help="subset")
     ap.add_argument("--seed", type=int, default=0, help="subset")
@@ -864,10 +868,10 @@ def main(argv=None):
         sd = torch.load(a.study_data, weights_only=False)
         if a.crv:
             sd.crv = np.load(a.crv)
-        rows = study.balanced_rows(sd) if a.balance_levels else None
-        from_study(sd, a.out, study.default_fetch(), rows,
+        balanced = np.isin(np.arange(len(sd.y)), study.balanced_rows(sd))
+        from_study(sd, a.out, study.default_fetch(), np.flatnonzero(balanced) if a.balance_levels else None,
                    {"source_run": str(a.study_data), "thresholds": [a.node_threshold, a.edge_threshold],
-                    "transcoders": "gemmascope", "balanced_levels": a.balance_levels})
+                    "transcoders": "gemmascope", "balanced_levels": a.balance_levels}, {"balanced": balanced})
     elif a.command == "subset":
         idx = select_rows(jsonl.read(a.bundle / "rows.jsonl"), a.classes, a.n_per_class, seed=a.seed)
         prev = {r["row_id"]: r.get("prev_line", "") for r in jsonl.read(a.steps)} if a.steps else None

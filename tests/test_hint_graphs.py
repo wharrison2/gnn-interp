@@ -466,8 +466,10 @@ def test_from_study_writes_a_bundle_of_the_error_study(tmp_path, fetch):
         d.anchor, d.kind = "final", "compute"
     sd.crv = np.arange(len(sd.y) * 2, dtype=float).reshape(-1, 2)
     rows = study.balanced_rows(sd)
-    meta = hint_graphs.from_study(sd, tmp_path / "b", fetch, rows, {"thresholds": [0.8, 0.98]})
+    flag = np.isin(np.arange(len(sd.y)), rows)
+    meta = hint_graphs.from_study(sd, tmp_path / "b", fetch, rows, {"thresholds": [0.8, 0.98]}, {"balanced": flag})
     b = hint_graphs.load_bundle(tmp_path / "b")
+    assert all(r["balanced"] is True for r in b.rows)
     assert meta["n_graphs"] == len(rows) == len(b.data) and meta["n_pca"] == study.N_PCA
     np.testing.assert_array_equal(b.y, sd.y[rows])
     assert list(b.cls) == ["incorrect" if v else "correct" for v in sd.y[rows]]
