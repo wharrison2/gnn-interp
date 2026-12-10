@@ -70,7 +70,8 @@ for repo in sys.argv[1:]:
     print(snapshot_download(repo))  # HF_TOKEN from the environment (gated Gemma)
 PY
 du -sh "$HF_HOME"
-[[ ${SKIP_TESTS:-0} == 1 ]] || "$PY" -m pytest -q -m "not slow"
+# cap threads: on many-core hosts (e.g. 252 cores) torch oversubscribes and the tests crawl for 30+ min
+[[ ${SKIP_TESTS:-0} == 1 ]] || OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 "$PY" -m pytest -q -m "not slow"
 "$PY" -m pip freeze > /root/pip_freeze.txt
 echo "$head $(date -u +%FT%TZ)" > /root/.setup_done
 echo "setup done"
