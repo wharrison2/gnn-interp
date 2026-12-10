@@ -20,10 +20,12 @@ Each method is a ``train.FitPredict``; ``train.grouped_cv`` runs them all on the
                 anything to confidence?; mildly optimistic, see ``baselines.hybrid_baseline``)
     ablations   graphconv with shuffled edges, without decoder PCA, with random decoder directions, without
                 logit nodes, without influence columns, without layer/position embeddings, and trained on
-                shuffled labels (a sanity check: AUROC ~0.5)
+                shuffled labels (a sanity check: AUROC ~0.5); deepsets without decoder PCA (with graphconv,
+                deepsets and graphconv_no_pca: edges x decoder directions, i.e. structure vs representations)
     variants    graphconv with 1, 3 or 4 conv layers (default 2), with a virtual node; opt-in (``--methods``)
 
-``--transfer`` also trains on medium + hard and tests on xhard. Each method's folds are checkpointed in
+``--balance-levels`` (task error) keeps as many incorrect as correct steps at each difficulty level
+(``balanced_rows``), so the level predicts nothing. ``--transfer`` also trains on medium + hard and tests on xhard. Each method's folds are checkpointed in
 ``cv/<method>-<config hash>.jsonl`` (with each GNN fit's epochs, best validation score and train AUROC), so a
 preempted run resumes. Writes ``summary.json`` (updated after each method) and ``oof.jsonl`` (per row:
 seed-averaged out-of-fold probability of every method).
@@ -37,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import dataclasses
 import hashlib
 import math
 import json
@@ -59,9 +62,10 @@ LEVEL_OF_OPS = {v["n_ops"]: k for k, v in LEVELS.items()}
 UNCERTAIN = (0.3, 0.9)  # p_min band where confidence alone is ambiguous
 MAIN = ("conf_final", "conf_min", "operands", "probe", "graph_size", "crv", "crv_rf", "crv_lr", "crv_no_logit",
         "graphconv", "deepsets", "conf_min+graphconv")
-ABLATED = ("graphconv_shuffled_edges", "graphconv_no_pca", "graphconv_random_pca", "graphconv_no_logits",
-           "graphconv_no_influence", "graphconv_no_position", "graphconv_shuffled_labels")
+ABLATED = ("graphconv_no_pca", "deepsets_no_pca", "graphconv_shuffled_edges", "graphconv_random_pca",
+           "graphconv_no_logits", "graphconv_no_influence", "graphconv_no_position", "graphconv_shuffled_labels")
 VARIANTS = ("graphconv_conv1", "graphconv_conv3", "graphconv_conv4", "graphconv_vn")  # not run by default
+# ABLATED and VARIANTS run at --ablation-seeds; compare them with graphconv averaged over as many seeds
 TRANSFER = ("conf_final", "conf_min", "operands", "probe", "crv", "graphconv", "deepsets")
 CONCAT_LAYERS = (6, 12, 18, 24)
 HINT_MAIN = ("conf_final", "conf_min", "operands", "probe", "probe_sweep", "probe_concat", "graph_size", "crv",
@@ -96,6 +100,28 @@ def resid_at(sd: StudyData, layer: int) -> np.ndarray:
     if layer not in have:
         raise ValueError(f"residual stream at layer {layer} was not saved; saved layers: {have}")
     return sd.resid[:, have.index(layer)].astype(np.float32)
+
+
+def balanced_rows(sd: StudyData, seed: int = 0) -> np.ndarray:
+    """Sorted row indices with equally many incorrect and correct steps at each level: every row of the
+    level's rarer label and a random sample of the other's."""
+    rng = np.random.default_rng(seed)
+    keep = []
+    for lv in np.unique(sd.level):
+        by_label = [np.flatnonzero((sd.level == lv) & (sd.y == v)) for v in (0, 1)]
+        n = min(map(len, by_label))
+        keep += [rng.choice(idx, n, replace=False) for idx in by_label]
+    return np.sort(np.concatenate(keep))
+
+
+def subset(sd: StudyData, rows) -> StudyData:
+    """``sd`` restricted to ``rows`` (the graphs are shared, not copied)."""
+    rows = np.asarray(rows)
+    take = lambda a: None if a is None else np.asarray(a)[rows]  # noqa: E731
+    return dataclasses.replace(sd, data=[sd.data[i] for i in rows], y=sd.y[rows], groups=sd.groups[rows],
+                               level=sd.level[rows], p_final=sd.p_final[rows], p_min=sd.p_min[rows],
+                               resid=sd.resid[rows], crv=take(sd.crv),
+                               info=None if sd.info is None else {k: take(v) for k, v in sd.info.items()})
 
 
 def level_of(problem_id: str) -> str:
@@ -261,6 +287,7 @@ def method_specs(sd: StudyData, cfg: TrainConfig, fetch, crv_X: np.ndarray, n_mo
         "deepsets": (g("deepsets"), gnn),
         "graphconv_shuffled_edges": (g("graphconv", ablation="shuffle_edges"), gnn),
         "graphconv_no_pca": (g("graphconv", pca=None), gnn),
+        "deepsets_no_pca": (g("deepsets", pca=None), gnn),
         "graphconv_random_pca": (g("graphconv", pca="random"), gnn),
         "graphconv_no_logits": (g("graphconv", ablation="drop_logits"), gnn),
         "graphconv_no_influence": (g("graphconv", ablation="drop_influence"), gnn),
@@ -400,7 +427,7 @@ def run_study(sd: StudyData, out: Path, methods, seeds, ablation_seeds, cfg: Tra
     oofs, averaged = {}, {}
     for name in methods:
         t = time.perf_counter()
-        seeds_m = ablation_seeds if name in ABLATED else seeds
+        seeds_m = ablation_seeds if name in ABLATED + VARIANTS else seeds
         if name == "conf_min+graphconv":
             if "graphconv" not in oofs:
                 raise ValueError("conf_min+graphconv stacks graphconv's out-of-fold scores: run graphconv first")
@@ -496,10 +523,12 @@ def main(argv=None):
     ap.add_argument("--methods", nargs="+", help=f"default: {' '.join(MAIN + ABLATED)}; hint tasks: "
                                                  f"{' '.join(HINT_MAIN)}; opt-in: {' '.join(VARIANTS)}")
     ap.add_argument("--no-ablations", action="store_true")
+    ap.add_argument("--balance-levels", action="store_true",
+                    help="task error: as many incorrect as correct steps at each level (balanced_rows)")
     ap.add_argument("--transfer", action="store_true", help="also train on medium+hard, test on xhard")
     ap.add_argument("--seeds", type=int, help="fold seeds (default 5; hint tasks 1)")
     ap.add_argument("--ensemble", type=int, help="GNN seeds averaged per fold (default 1; hint tasks 5)")
-    ap.add_argument("--ablation-seeds", type=int, default=1)
+    ap.add_argument("--ablation-seeds", type=int, default=1, help="fold seeds of the ablations and variants")
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--probe-layers", type=int, nargs="+", help="probe_sweep candidates (default: all saved)")
     ap.add_argument("--processes", type=int, default=8, help="for the CRV statistics")
@@ -509,6 +538,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if (a.task == "error") != (a.run is not None):
         ap.error("--run goes with --task error, --bundle with the hint tasks")
+    if a.balance_levels and a.task != "error":
+        ap.error("--balance-levels is for --task error")
     a.out.mkdir(parents=True, exist_ok=True)
     cfg = TrainConfig(device="cuda" if torch.cuda.is_available() else "cpu", max_epochs=a.max_epochs)
     fetch, crv_cache, meta = None, a.out / "crv.npy", {}
@@ -526,6 +557,10 @@ def main(argv=None):
             jsonl.save_atomic(sd, cache)
         crv_cache = a.out / f"crv_{tag}.npy"
         meta |= {"anchor": a.anchor, "thresholds": [a.node_threshold, a.edge_threshold]}
+        if a.balance_levels:  # CRV statistics of every row (cached), then the balanced rows
+            sd.crv = crv_matrix(sd.data, crv_cache, a.processes)
+            sd = subset(sd, balanced_rows(sd))
+            meta["balanced_levels"] = True
     summary = run_task(sd, a.out, a.task, a.methods, a.seeds, a.ensemble, fetch, a.folds, not a.no_ablations,
                        a.ablation_seeds, a.transfer, a.processes, a.probe_layers, cfg, crv_cache, meta)
     print(results_table(summary))

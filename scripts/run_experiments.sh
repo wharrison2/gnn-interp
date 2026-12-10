@@ -8,7 +8,10 @@
 # attribution batch sizes; dataset builds the graphs. The calibration run (2026-11-15) used
 # STEPS="memory balance batch sizes store confidence gnn cv probe". The full run: STEPS="fetch balance_full
 # dataset_full" (extends the fetched calibration problems to 155 per level without easy, then graphs at the
-# final token for every labelled step); then STEPS=study trains and compares every model on them.
+# final token for every labelled step); then STEPS=study trains and compares every model on them, and
+# STEPS=study_balanced does it on the rows with as many incorrect as correct steps per level, with every
+# ablation and variant at 3 seeds (copy runs/study/{study_data,crv}_*.pt|npy into runs/study_balanced first
+# to skip rebuilding them).
 # Also written: runs/pip_freeze.txt (installed versions) and runs/gpu_util.csv (GPU use every 30 s).
 # Preemption: runs/.resume records the current step and settings; scripts/vm_startup.sh relaunches from it
 # on boot. It is removed when the run finishes or a step fails (kept if the step was killed by a signal).
@@ -24,6 +27,11 @@ read -ra steps <<< "$STEPS"
 # step name -> experiment + args. *_it steps (instruct model): with the current prompt the instruct model
 # ignores the step format (2026-11-16); run them explicitly if the prompt changes.
 # precision (fp32 vs bf16) needs > 24 GB: fp32 OOMs even in generation on an L4; run it on a larger GPU.
+# the study's methods, then the ablations and variants, cheapest questions first
+BALANCED_METHODS="conf_final conf_min operands probe graph_size crv crv_rf crv_lr crv_no_logit graphconv deepsets
+conf_min+graphconv graphconv_no_pca deepsets_no_pca graphconv_shuffled_edges graphconv_no_influence
+graphconv_no_position graphconv_no_logits graphconv_random_pca graphconv_vn graphconv_conv1 graphconv_conv3
+graphconv_conv4 graphconv_shuffled_labels"
 declare -A cmd=(
   [memory]="memory --out runs/memory"
   [balance]="balance --out runs/balance --n 70 --dtype $DTYPE"
@@ -44,6 +52,7 @@ declare -A cmd=(
   [dataset_full]="dataset --out runs/dataset_full --steps runs/balance --all-problems --levels medium hard xhard --anchors final --confidence runs/confidence/confidence.jsonl --dtype $DTYPE"
   # study steps run gnn_interp.study instead (GNNs vs baselines on the same folds; see its docstring)
   [study]="--run runs/dataset_full --out runs/study --transfer"
+  [study_balanced]="--run runs/dataset_full --out runs/study_balanced --balance-levels --ablation-seeds 3 --methods $BALANCED_METHODS"
 )
 fetch() {  # the calibration generations (records, steps, generations; no residuals) and confidence numbers
   [[ "$CALIB" == gs://* ]] || { echo "fetch needs BUCKET or CALIB (got '$CALIB')"; return 2; }

@@ -34,6 +34,19 @@ def make_study(n_problems: int = 30, steps: int = 3, seed: int = 0) -> study.Stu
     return study.StudyData(data, y, np.array(groups), np.array(level), np.clip(p_min + 0.05, 0, 1), p_min, resid)
 
 
+def test_balanced_rows_split_every_level_evenly():
+    sd = make_study(n_problems=60)
+    sd.crv = np.arange(len(sd.y))[:, None]
+    rows = study.balanced_rows(sd)
+    b = study.subset(sd, rows)
+    for lv in LEVELS:
+        n_wrong, n_right = (sum((sd.level == lv) & (sd.y == v)) for v in (1, 0))
+        assert sum((b.level == lv) & (b.y == 1)) == sum((b.level == lv) & (b.y == 0)) == min(n_wrong, n_right)
+    assert len(set(rows)) == len(rows) and (b.crv[:, 0] == rows).all()  # aligned: every field indexed alike
+    assert [d.problem_id for d in b.data] == list(b.groups) and (b.y == [int(d.y.item()) for d in b.data]).all()
+    assert (study.balanced_rows(sd) == rows).all()  # deterministic
+
+
 @pytest.mark.slow
 def test_crv_matrix_workers_get_no_tensors():
     """Tensors sent to worker processes use one open file each, so ~900 graphs failed on the VM."""
