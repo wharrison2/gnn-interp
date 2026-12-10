@@ -272,7 +272,8 @@ def _sync(cmd: str | None):
 def _graph_name(row_id) -> str:
     """File-safe, unique name (row IDs contain ``|``)."""
     rid = str(row_id)
-    return f"{re.sub(r'[^\w.-]', '_', rid)}_{hashlib.sha1(rid.encode()).hexdigest()[:6]}"
+    safe = re.sub(r"[^\w.-]", "_", rid)  # outside the f-string: Python < 3.12 forbids backslashes there
+    return f"{safe}_{hashlib.sha1(rid.encode()).hexdigest()[:6]}"
 
 
 def build(model, steps_path: Path, out_dir: Path, batch_size: int = 64, max_feature_nodes: int = 4096,
