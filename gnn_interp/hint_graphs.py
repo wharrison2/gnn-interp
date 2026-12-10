@@ -147,10 +147,13 @@ def locate(row: dict, tokenizer) -> dict:
     tokens, offsets = encode(tokenizer, text + EOT if eot else text)
     pos, exact = char_to_token(offsets, c)
     line_start, line_end = tokens_in(offsets, start, end)
-    prev = [ln.strip() for ln in text[:start].split("\n") if ln.strip() and not ln.strip().startswith("<")]
+    # the line the step starts from: the labeller's ``prev_line`` (the problem expression for a reply's first line);
+    # else the reply's previous line. Never a prompt line (that would be the user's hint sentence).
+    prev = [ln.strip() for ln in text[len(prompt):start].split("\n") if ln.strip()]
+    prev_line = row.get("prev_line") or (prev[-1] if prev else "")
     prompt_ids = encode(tokenizer, prompt)[0]
     return {"tokens": tokens, "pos": pos, "anchor_exact": exact, "anchor_eot": eot, "line_start": line_start,
-            "line_end": line_end, "line": text[start:end].strip(), "prev_line": prev[-1] if prev else "", "n_prompt": len(prompt_ids),
+            "line_end": line_end, "line": text[start:end].strip(), "prev_line": prev_line, "n_prompt": len(prompt_ids),
             "line_ok": text[start:end].strip() == str(row.get("line", text[start:end])).strip(),
             "prompt_prefix_ok": torch.equal(tokens[:len(prompt_ids)], prompt_ids)}
 
@@ -687,7 +690,7 @@ def load_bundle(path: str | Path) -> HintBundle:
         sd = b.study_data(np.flatnonzero(b.split == "train"))   # study.StudyData
         pca = graph_data.DecoderPCA(8).fit(train_data, b.fetch)  # per fold, b.fetch replaces CachedFetch
 
-    Each ``Data`` also has ``problem_id, step_idx, row_id, anchor, kind, cls, split, line, prev_line``.
+    Each ``Data`` also has ``problem_id, step_idx, row_id, anchor, kind, cls, split, line, prev_line, line_idx``.
     """
     path = Path(path)
     meta = json.loads((path / "manifest.json").read_text())
@@ -703,6 +706,7 @@ def load_bundle(path: str | Path) -> HintBundle:
         d.problem_id, d.step_idx, d.row_id = r["problem_id"], r["step_idx"], r["row_id"]
         d.anchor, d.kind, d.cls, d.split = r["anchor"], r["kind"], r.get("cls"), r.get("split")
         d.line, d.prev_line = r.get("line", ""), r.get("prev_line", "")
+        d.line_idx = r.get("hint_step_idx", 0)  # the line's index in the reply (``step_idx`` indexes the records)
     dec = torch.load(path / "decoders.pt", weights_only=False)
     col = lambda k: np.array([r.get(k) for r in rows])  # noqa: E731
     return HintBundle(data, rows, col("label").astype(int), col("problem_id"), col("level"), col("cls"),

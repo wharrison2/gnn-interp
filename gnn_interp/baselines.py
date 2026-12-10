@@ -197,7 +197,8 @@ def operand_baseline(data_list) -> FitPredict:
 
     The real confound control: does problem difficulty alone predict the model's errors?
     """
-    X = np.array([difficulty_features(d.line, getattr(d, "prev_line", ""), getattr(d, "step_idx", 0))
+    # line_idx (hint bundles): the line's place in the reply; step_idx there only indexes the problem's records
+    X = np.array([difficulty_features(d.line, getattr(d, "prev_line", ""), getattr(d, "line_idx", getattr(d, "step_idx", 0)))
                   for d in data_list])
     return matrix_fit_predict(X, _labels(data_list), _gbm)
 

@@ -119,6 +119,14 @@ def test_locate_maps_characters_to_tokens():
         hint_graphs.encode(tok, "<bos>" + text)  # BOS must come from the tokenizer only
 
 
+def test_prev_line_of_first_step_is_the_expression_not_the_hint():
+    """A reply's first line starts from the problem expression; the prompt's last line is the user's hint."""
+    tok, row = CharTok(), make_rows()[1]
+    row["anchor_char"] = len(row["prompt"]) + len("= 12 + 2")  # the reply's first line
+    assert hint_graphs.locate(row | {"prev_line": "12 + 35"}, tok)["prev_line"] == "12 + 35"
+    assert hint_graphs.locate(row, tok)["prev_line"] == ""  # no labeller value: never a prompt line
+
+
 def test_anchor_at_the_end_maps_to_end_of_turn():
     """The reply's last line without a newline: generation stopped at <end_of_turn>, which decoding dropped."""
     tok, row = CharTok(), make_rows()[1]
@@ -341,6 +349,7 @@ def test_export_bundle_roundtrip(run, tmp_path, fetch, monkeypatch):
     assert meta["n_graphs"] == len(b.data) == len(ref) == 6 and meta["n_decoder_rows"] == len(b.fetch.norm)
     for d, r in zip(b.data, ref):
         assert d.problem_id == r.problem_id and d.step_idx == r.step_idx and d.line == r.line
+        assert d.line_idx == 1  # the reply line (make_rows: step 1), not the record index
         assert d.edge_index.dtype == torch.int32  # kept small; GraphClassifier casts per batch
         for k in ("x", "edge_index", "node_type", "layer_idx", "pos_idx", "anchor_index", "feat_key", "logit_probs", "y"):
             assert torch.equal(d[k], r[k].to(d[k].dtype)), k
