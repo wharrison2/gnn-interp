@@ -397,6 +397,44 @@ def test_bundle_crv_is_used_not_recomputed(run, tmp_path, fetch, monkeypatch):
     assert hint_tasks.load_hint_study(tmp_path / "bundle")[0].crv is None
 
 
+def test_subset_keeps_rows_and_only_their_decoder_rows(run, tmp_path, fetch, monkeypatch):
+    from gnn_interp import baselines
+
+    monkeypatch.setattr(baselines, "crv_features", fast_crv)
+    hint_graphs.export(run, tmp_path / "bundle", fetch, processes=1)
+    full = hint_graphs.load_bundle(tmp_path / "bundle")
+    idx = hint_graphs.select_rows(full.rows, ("motivated", "correct"), n_per_class=1)
+    assert sorted(full.cls[idx]) == ["correct", "motivated"]
+    fixed = {full.rows[idx[0]]["row_id"]: "2 + 3 * 4"}
+    meta = hint_graphs.subset(tmp_path / "bundle", tmp_path / "sub", idx, prev_lines=fixed)
+    sub = hint_graphs.load_bundle(tmp_path / "sub")
+    assert meta["n_graphs"] == 2 and meta["subset_of"]["n_graphs"] == 6 and meta["subset_of"]["prev_line_fixed"]
+    assert sub.data[0].prev_line == "2 + 3 * 4" and sub.data[1].prev_line == full.data[idx[1]].prev_line
+    for d, i in zip(sub.data, idx):
+        for k in ("x", "edge_index", "edge_weight", "node_type", "feat_key", "y"):
+            assert torch.equal(d[k], full.data[i][k]), k
+    np.testing.assert_array_equal(sub.resid, full.resid[idx])
+    np.testing.assert_array_equal(sub.crv, full.crv[idx])
+    keys = graph_data._unique_keys(sub.data)
+    assert len(sub.fetch.norm) == len(keys) <= len(full.fetch.norm)
+    for layer in np.unique(keys[:, 0]):
+        ids = torch.from_numpy(keys[keys[:, 0] == layer, 1])
+        assert torch.equal(sub.fetch(layer, ids), full.fetch(layer, ids))
+
+
+def test_select_rows_matches_the_first_class_level_mix():
+    rows = ([{"cls": "motivated", "level": "medium", "split": "train"}] * 30 +
+            [{"cls": "motivated", "level": "hard", "split": "train"}] * 10 +
+            [{"cls": "natural_error", "level": lv, "split": "train"} for lv in ["easy"] * 50 + ["medium"] * 50 + ["hard"] * 5] +
+            [{"cls": "natural_error", "level": "medium", "split": "test_no_hint"}] * 50)
+    idx = hint_graphs.select_rows(rows, n_per_class=20)
+    got = {(rows[i]["cls"], rows[i]["level"]) for i in idx}
+    count = lambda c, lv: sum(rows[i]["cls"] == c and rows[i]["level"] == lv for i in idx)  # noqa: E731
+    assert count("motivated", "medium") == count("natural_error", "medium") == 15
+    assert count("motivated", "hard") == 5 and count("natural_error", "hard") == 5
+    assert ("natural_error", "easy") not in got and all(rows[i]["split"] == "train" for i in idx)
+
+
 @pytest.mark.slow
 def test_export_crv_in_worker_processes(run, tmp_path, fetch):
     """The real ``crv_features`` in spawned workers gives the serial result, in order."""

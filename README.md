@@ -45,7 +45,11 @@ installed), `gpu` (CUDA device; skipped if unavailable). Tests need no network o
 !git clone https://github.com/wharrison2/gnn-interp && cd gnn-interp && pip install -r requirements.txt
 ```
 Then run from the repo root (`from gnn_interp import ...`).
-`notebooks/hint_study.ipynb`: the hint study on a `hint_graphs export` bundle copied from a bucket (paths in its
+`notebooks/gnn_tutorial.ipynb`: self-contained tutorial (free T4, only `torch_geometric` installed): downloads a
+public `hint_graphs subset` bundle, defines the signed GraphConv classifier in PyG (checked against
+`models.GraphClassifier`), problem-grouped CV vs a residual probe, graph statistics and ablations, and
+gradient-based saliency.
+`notebooks/hint_study.ipynb`: the full hint study on a `hint_graphs export` bundle copied from a bucket (paths in its
 config cell); results go back to the bucket.
 
 ## GPU VM (Google Cloud)

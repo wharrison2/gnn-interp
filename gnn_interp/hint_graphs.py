@@ -5,6 +5,8 @@
     python -m gnn_interp.hint_graphs build  --steps steps.jsonl --out runs/hint_graphs [--batch-size 64]
                                             [--transcoders instruct_ft]
     python -m gnn_interp.hint_graphs export --run runs/hint_graphs --out runs/hint_bundle
+    python -m gnn_interp.hint_graphs subset --bundle runs/hint_bundle --out runs/hint_bundle_colab
+                                            [--steps steps.jsonl --n-per-class 250]   (the Colab tutorial's data)
 
 ``--transcoders`` (``transcoders.SETS``): ``gemmascope`` (default; the base-model GemmaScope set) or
 ``instruct_ft`` (GemmaScope re-fit on ``-it``). A run directory holds one set: ``run.json`` records it (runs
@@ -716,16 +718,83 @@ def load_bundle(path: str | Path) -> HintBundle:
                       np.load(path / meta["crv"]) if "crv" in meta else None)
 
 
+def select_rows(rows: list[dict], classes=("motivated", "natural_error"), n_per_class: int = 250,
+                split: str = "train", seed: int = 0) -> np.ndarray:
+    """Sorted indices of ``n_per_class`` rows of each class in ``split``, every class with the first class's level
+    mix (so level is not a shortcut between classes). A class short of rows at a level gives all it has there."""
+    rng = np.random.default_rng(seed)
+    cls, level = np.array([r.get("cls") for r in rows]), np.array([r.get("level") for r in rows])
+    pool = np.array([r.get("split") == split for r in rows])
+    first = pool & (cls == classes[0])
+    levels, counts = np.unique(level[first], return_counts=True)
+    quota = np.floor(counts / counts.sum() * n_per_class).astype(int)
+    quota[np.argsort(-counts)[:n_per_class - quota.sum()]] += 1  # largest levels take the rounding remainder
+    keep = []
+    for c in classes:
+        for lv, k in zip(levels, quota):
+            idx = np.flatnonzero(pool & (cls == c) & (level == lv))
+            keep.append(rng.choice(idx, min(k, len(idx)), replace=False))
+    return np.sort(np.concatenate(keep))
+
+
+def subset(bundle: Path, out: Path, idx, prev_lines: dict | None = None) -> dict:
+    """Write rows ``idx`` of an ``export`` bundle as a smaller bundle of the same format (``load_bundle`` reads it).
+
+    Graphs, residuals and CRV rows are copied as stored; decoder rows are cut to the ones the kept graphs use.
+    ``prev_lines``: ``row_id -> prev_line`` overrides (bundles exported before src 252eaec stored the user's hint
+    sentence as a reply's first ``prev_line``; pass the labeller's from the build's steps.jsonl).
+    """
+    bundle, idx = Path(bundle), np.asarray(idx, dtype=int)
+    out.mkdir(parents=True, exist_ok=True)
+    meta = json.loads((bundle / "manifest.json").read_text())
+    if meta["format"] != BUNDLE_FORMAT:
+        raise ValueError(f"unknown bundle format {meta['format']!r}")
+    rows = jsonl.read(bundle / "rows.jsonl")
+    rows = [{**rows[i], "prev_line": (prev_lines or {}).get(rows[i]["row_id"], rows[i].get("prev_line", ""))}
+            for i in idx]
+    graphs = torch.load(bundle / "graphs.pt", weights_only=False, mmap=True)
+    packed = [graphs[i] for i in idx]
+    used = np.unique(torch.cat([p["feat_key"] for p in packed]).long().numpy(), axis=0)
+
+    dec = torch.load(bundle / "decoders.pt", weights_only=False, mmap=True)
+    code = lambda k: k[:, 0].astype(np.int64) << 32 | k[:, 1].astype(np.int64)  # noqa: E731  (layer, id) -> int
+    keep = torch.from_numpy(np.flatnonzero(np.isin(code(dec["keys"].long().numpy()), code(used))))
+    if len(keep) != len(used):
+        raise ValueError(f"{len(used) - len(keep)} decoder rows used by the kept graphs are not in the bundle")
+
+    torch.save(packed, out / "graphs.pt")
+    torch.save({"resid": torch.load(bundle / "resid.pt", mmap=True)["resid"][idx].clone()}, out / "resid.pt")
+    torch.save({k: dec[k][keep].clone() for k in ("keys", "unit", "norm")}, out / "decoders.pt")
+    (out / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    files = ["graphs.pt", "resid.pt", "decoders.pt", "rows.jsonl"]
+    if "crv" in meta:
+        np.save(out / "crv.npy", np.load(bundle / meta["crv"])[idx])
+        files.append("crv.npy")
+    sizes = {f: (out / f).stat().st_size for f in files}
+    meta |= {"n_graphs": len(rows), "n_decoder_rows": len(keep), "bytes": sizes,
+             "mb_per_graph": sum(sizes.values()) / len(rows) / 1e6,
+             "subset_of": {"source_run": meta.get("source_run"), "n_graphs": meta["n_graphs"],
+                           "prev_line_fixed": prev_lines is not None}}
+    jsonl.save_text(out / "manifest.json", json.dumps(meta, indent=2))
+    print(f"subset: {len(rows)} graphs, {len(keep)} decoder rows, {sum(sizes.values()) / 1e9:.2f} GB", flush=True)
+    return meta
+
+
 # --------------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------------
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["check", "build", "export"])
+    ap.add_argument("command", choices=["check", "build", "export", "subset"])
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--steps", type=Path, help="check/build: hint_data steps.jsonl")
+    ap.add_argument("--steps", type=Path, help="check/build: hint_data steps.jsonl; subset: the build's steps.jsonl "
+                    "(its prev_line replaces the bundle's, which bundles before src 252eaec got wrong)")
     ap.add_argument("--run", type=Path, help="export: a build output directory")
+    ap.add_argument("--bundle", type=Path, help="subset: an export bundle")
+    ap.add_argument("--classes", nargs="+", default=["motivated", "natural_error"], help="subset")
+    ap.add_argument("--n-per-class", type=int, default=250, help="subset")
+    ap.add_argument("--seed", type=int, default=0, help="subset")
     ap.add_argument("--model", default="instruct", choices=list(gemma.MODELS), help="build: model")
     ap.add_argument("--transcoders", choices=SETS, help="check/build: transcoder set of the instruct model "
                     "(default gemmascope); export: the set the run was built with (default: its run.json)")
@@ -748,6 +817,10 @@ def main(argv=None):
         check(a.steps, a.out, a.n, a.n_graphs, load=lambda w, t: load_model(w, a.dtype, transcoders=t),
               batch_size=a.batch_size, max_feature_nodes=a.max_feature_nodes,
               transcoders=a.transcoders or "gemmascope", compare=a.compare_transcoders)
+    elif a.command == "subset":
+        idx = select_rows(jsonl.read(a.bundle / "rows.jsonl"), a.classes, a.n_per_class, seed=a.seed)
+        prev = {r["row_id"]: r.get("prev_line", "") for r in jsonl.read(a.steps)} if a.steps else None
+        subset(a.bundle, a.out, idx, prev)
     elif a.command == "build":
         tc = a.transcoders or "gemmascope"
         build(load_model(a.model, a.dtype, transcoders=tc), a.steps, a.out, a.batch_size, a.max_feature_nodes,
