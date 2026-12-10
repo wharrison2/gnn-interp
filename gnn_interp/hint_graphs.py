@@ -865,6 +865,9 @@ def main(argv=None):
     elif a.command == "from-study":
         from . import study
 
+        import __main__
+
+        __main__.StudyData = study.StudyData  # `python -m gnn_interp.study` pickled it as __main__.StudyData
         sd = torch.load(a.study_data, weights_only=False)
         if a.crv:
             sd.crv = np.load(a.crv)
