@@ -3,6 +3,7 @@ torch  # unpinned: the VM venv reuses the Deep Learning VM image's CUDA build (2
 torch_geometric==2.8.1
 scikit-learn==1.9.1
 networkx==3.7
+matplotlib==3.10.6  # gnn_interp.figures
 numpy==2.5.4
 transformers==4.57.3
 pytest==9.2.0

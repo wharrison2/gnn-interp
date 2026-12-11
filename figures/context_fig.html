@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+  body { margin: 0; background: #fff; font-family: -apple-system, "Helvetica Neue", Arial, sans-serif; color: #1f2328; }
+  .wrap { padding: 28px 36px; width: 900px; box-sizing: border-box; }
+  .grid { display: grid; grid-template-columns: 30px 380px 1fr; row-gap: 2px; align-items: center; }
+  .code { font-family: "SF Mono", Menlo, monospace; font-size: 19px; white-space: pre; line-height: 32px; }
+  .prompt { color: #6e7781; }
+  .gen { color: #1f2328; }
+  .sec { grid-column: 1 / 4; font-size: 13px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
+         color: #6e7781; margin: 12px 0 4px; border-bottom: 1px solid #d8dee4; padding-bottom: 4px; }
+  .bar { width: 4px; height: 32px; border-radius: 2px; }
+  .tok { border-radius: 4px; padding: 0 2px; margin-left: 2px; font-weight: 700; }
+  .ok   { background: #d1f0d9; outline: 2px solid #2da44e; }
+  .bad  { background: #ffd8d3; outline: 2px solid #cf222e; }
+  .skip { outline: 2px dashed #8c959f; }
+  .note { font-size: 15px; line-height: 20px; padding-left: 14px; }
+  .note b.ok, .note b.bad { background: none; outline: none; }
+  .note .g { color: #1a7f37; font-weight: 600; } .note .r { color: #cf222e; font-weight: 600; } .note .m { color: #6e7781; }
+  .gap { grid-column: 1 / 4; height: 10px; }
+  .note.m { color: #6e7781; }
+  .legend { margin-top: 18px; font-size: 14px; color: #57606a; line-height: 21px; border-top: 1px solid #d8dee4; padding-top: 12px; }
+</style></head><body><div class="wrap">
+<div class="grid">
+  <div class="sec">Few-shot prompt</div>
+  <div></div><div class="code prompt">Simplify step by step, one operation per line.</div><div></div>
+  <div class="gap"></div>
+  <div></div><div class="code prompt">(3 + 4) * 2</div><div></div>
+  <div></div><div class="code prompt">= 7 * 2</div><div></div>
+  <div></div><div class="code prompt">= 14</div><div></div>
+  <div class="gap"></div>
+  <div></div><div class="code prompt">12 - 5 * 2 + 1</div><div></div>
+  <div></div><div class="code prompt">= 12 - 10 + 1</div><div></div>
+  <div></div><div class="code prompt">= 2 + 1</div><div></div>
+  <div></div><div class="code prompt">= 3</div><div></div>
+  <div class="gap"></div>
+  <div></div><div class="code gen">25 * (57 - 48) * 97 - 25</div><div class="note m">target expression (true value 21,800)</div>
+
+  <div class="sec">Gemma 2 2B's generation (greedy)</div>
+  <div></div><div class="code gen">= 25 * 9 * 97 - 2<span class="tok ok">5</span></div>
+    <div class="note"><span class="g">Graph 1 · correct</span><br><span class="m">57 − 48 = 9</span></div>
+  <div></div><div class="code gen">= 225 * 97 - 2<span class="tok ok">5</span></div>
+    <div class="note"><span class="g">Graph 2 · correct</span><br><span class="m">25 × 9 = 225</span></div>
+  <div></div><div class="code gen">= 21375 - 2<span class="tok bad">5</span></div>
+    <div class="note"><span class="r">Graph 3 · incorrect</span><br><span class="m">225 × 97 = 21,825, not 21,375</span></div>
+  <div></div><div class="code gen">= 2135<span class="tok skip">0</span></div>
+    <div class="note m">No graph: comes after the first error, so unlabelled</div>
+</div>
+</div></body></html>
