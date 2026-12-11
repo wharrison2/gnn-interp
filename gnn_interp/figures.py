@@ -40,7 +40,7 @@ FAMILIES = {  # fixed order = colour slot order (validated categorical palette, 
 METHODS = {  # study method name -> (label, family)
     "graphconv": ("GraphConv (ours)", "Ours (GNN)"),
     "conf_min+graphconv": ("GraphConv + confidence (stacked)", "Ours (GNN)"),
-    "crv": ("CRV, gradient boosting", "Graph statistics"),
+    "crv": ("CRV", "Graph statistics"),
     "crv_rf": ("CRV, random forest", "Graph statistics"),
     "crv_lr": ("CRV, logistic regression", "Graph statistics"),
     "crv_no_logit": ("CRV without logit statistics", "Graph statistics"),
@@ -55,7 +55,7 @@ METHODS = {  # study method name -> (label, family)
     "hint_meta": ("Hint framing", "Text only"),
     "error_type": ("Error type", "Text only"),
     "anchor_kind": ("Anchor token kind", "Text only"),
-    "text_gbm": ("Visible context (line + prompt variant)", "Text only"),
+    "text_gbm": ("Visible context", "Text only"),
     "line_gbm": ("Written line", "Text only"),
     "eq": ("Line equals hinted number", "Text only"),
 }
@@ -253,12 +253,12 @@ def _methods(block: dict, suffix: str = "/train") -> dict:
     return out
 
 
-def hint_results(path, phase2: Study | None = None) -> dict[str, Results]:
-    """The matched test of motivated reasoning (``results.json``) as panels: "matched" (every natural error, within
-    problem, detectors retrained on matched rows; with the no-PCA ablation), "same_prompt", "phase2_within"
-    (phase-2-trained detectors scored within problem), "other" (bends vs non-restored natural errors), "strict" / "strict_framing" (bends vs
-    restored natural errors whose dropped term reappears, within problem / within problem and framing) and "phase2_pooled" (pooled AUROC of the phase-2 study; intervals from ``phase2``'s
-    summary if given). ``differences``: GraphConv - visible context per design, for ``differences``."""
+def hint_results(path) -> dict[str, Results]:
+    """The matched test of motivated reasoning (``results.json``) as panels, all scored within problem by detectors
+    retrained on matched rows: "matched" (every natural error; with the no-PCA ablation), "same_prompt", "other"
+    (bends vs non-restored natural errors), "strict" / "strict_framing" (bends vs restored natural errors whose
+    dropped term reappears, within problem / within problem and framing). ``differences``: GraphConv - visible
+    context per design, for ``differences``."""
     r = json.loads(Path(path).read_text())
     line, strict = r["written_line_baseline"], r["restored_term_reappears"]
     nopca = r["no_decoder_pca"]["same_problem"]["graphconv_no_pca/train - graphconv/train"]
@@ -268,17 +268,11 @@ def hint_results(path, phase2: Study | None = None) -> dict[str, Results]:
                                      "lo": nopca["lo"], "hi": nopca["hi"]}]),
         "same_prompt": Results("Identical prompts", _methods(r["matched_same_prompt"]) | _methods(line["same_prompt"]),
                                "Within-prompt AUROC"),
-        "phase2_within": Results("Phase-2-trained, within problem",
-                                 {k.split("/")[0]: _est(v) for k, v in r["phase2_trained_on_matched"].items()
-                                  if k.endswith("/test/same_problem")}),
         "other": Results("Non-restored natural errors", _methods(r["restored_vs_other_natural_errors"]["other"])),
         "strict": Results("Restored natural errors", _methods(strict["problem"])),
         "strict_framing": Results("Restored natural errors, same framing", _methods(strict["problem x framing"]),
                                   "Within-problem-and-framing AUROC"),
     }
-    pooled = {k: {"auroc": v, "auroc_ci95": phase2.methods[k]["auroc_ci95"] if phase2 and phase2.has(k) else None}
-              for k, v in r["phase2_pooled_auroc"].items() if isinstance(v, (int, float))}
-    out["phase2_pooled"] = Results("Phase 2, across problems", pooled, "AUROC, pooled across problems")
     rob = r["excluding_problems_reached_without_hint"]
     diffs = [("All matched rows", r["matched_within_problem"]["graphconv/train - text_gbm/train"]),
              ("Identical prompts only", r["matched_same_prompt"]["graphconv/train - text_gbm/train"]),
@@ -422,8 +416,7 @@ STUDIES = {  # key -> (panel name, directory under --runs)
     "error": ("Arithmetic errors", "gnn-full/study_balanced"),
     "error_full": ("Arithmetic errors (all rows)", "gnn-full/study"),
 }
-PHASE2 = "runpod/gnn-hg-full/phase2/hint_study2/motivated_vs_natural"  # only for the phase-2 pooled intervals
-HINT_DETECTORS = ("graphconv", "crv_rf", "probe", "text_gbm", "line_gbm")
+HINT_DETECTORS = ("graphconv", "crv", "probe", "text_gbm")  # every motivated-reasoning panel shows only these
 
 
 def write_all(runs: Path, out: Path, hint: Path | None = None, fmt: str = "png") -> list[Path]:
@@ -439,11 +432,9 @@ def write_all(runs: Path, out: Path, hint: Path | None = None, fmt: str = "png")
             st[k] = Study.load(name, runs / d, rows)
     figs = {}
     if hint and Path(hint).exists():
-        phase2 = Study.load("phase 2", runs / PHASE2) if (runs / PHASE2 / "oof.jsonl").exists() else None
-        h = hint_results(hint, phase2)
-        st["hint"] = dataclasses.replace(h["matched"], name="Motivated reasoning")
-        retrained = dataclasses.replace(h["matched"], name="Retrained on matched rows, within problem")
-        figs["hint_collapse"] = methods([h["phase2_pooled"], h["phase2_within"], retrained], HINT_DETECTORS)
+        h = hint_results(hint)
+        st["hint"] = dataclasses.replace(h["matched"], name="Motivated reasoning", methods={
+            k: v for k, v in h["matched"].methods.items() if k in HINT_DETECTORS})
         figs["hint_all"] = methods([h["matched"]], HINT_DETECTORS)
         figs["hint_subsets"] = methods([h["matched"], h["other"], h["strict"]], HINT_DETECTORS)
         figs["hint_strict"] = methods([h["strict"], h["strict_framing"]], HINT_DETECTORS)

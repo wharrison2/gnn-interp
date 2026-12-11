@@ -92,12 +92,9 @@ def test_every_figure_renders(tmp_path):
 
 def test_hint_results_reads_every_panel(tmp_path):
     est = lambda v: {"value": v, "lo": v - 0.05, "hi": v + 0.05}  # noqa: E731
-    conc = lambda v: {"concordance": v, "ci": [v - 0.05, v + 0.05]}  # noqa: E731
     block = {"graphconv/train": est(0.92), "probe/train": est(0.88), "text_gbm/train": est(0.93), "eq": est(0.72),
              "graphconv/train - text_gbm/train": est(-0.01)}
-    r = {"phase2_pooled_auroc": {"graphconv": 0.84, "probe": 0.84},
-         "phase2_trained_on_matched": {"graphconv/test/same_problem": conc(0.5), "probe/test/same_prompt": conc(0.6)},
-         "matched_within_problem": block, "matched_same_prompt": block,
+    r = {"matched_within_problem": block, "matched_same_prompt": block,
          "written_line_baseline": {"same_problem": {"line_gbm/train": est(0.78)},
                                    "same_prompt": {"line_gbm/train": est(0.94)}},
          "no_decoder_pca": {"same_problem": {"graphconv_no_pca/train - graphconv/train": est(-0.02)}},
@@ -108,12 +105,10 @@ def test_hint_results_reads_every_panel(tmp_path):
     (tmp_path / "results.json").write_text(json.dumps(r))
     h = figures.hint_results(tmp_path / "results.json")
     assert set(h["matched"].methods) == {"graphconv", "probe", "text_gbm", "eq", "line_gbm"}
-    assert h["phase2_within"].methods == {"graphconv": {"auroc": 0.5, "auroc_ci95": [0.45, 0.55]}}
-    assert h["phase2_pooled"].methods["graphconv"]["auroc_ci95"] is None
     assert h["strict_framing"].methods["graphconv"]["auroc"] == 0.83 and h["other"].has("graphconv")
     assert [d["method"] for d in h["matched"].deltas()] == ["graphconv_no_pca"] and len(h["differences"]) == 5
     figures.style()
-    for fig in (figures.methods([h["phase2_pooled"], h["phase2_within"], h["matched"]], ("graphconv", "probe")),
+    for fig in (figures.methods([h["matched"], h["strict"]], ("graphconv", "probe")),
                 figures.ablations([h["matched"]]), figures.differences(h["differences"], "x")):
         fig.savefig(tmp_path / "f.png")
         figures.plt.close(fig)
