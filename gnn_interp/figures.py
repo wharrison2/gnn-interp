@@ -73,6 +73,7 @@ ABLATIONS = {  # method name -> label; each is compared with graphconv on the sa
     "graphconv_conv4": "4 layers",
     "graphconv_vn": "Virtual node",
 }
+HINT_DETECTORS = ("graphconv", "crv", "probe", "text_gbm")  # every motivated-reasoning panel shows only these
 KEY_METHODS = ("graphconv", ("crv", "crv_rf"), ("probe_sweep", "probe"), "operands", "conf_min")  # tuple: first present
 LEVELS = ("easy", "medium", "hard", "xhard")
 
@@ -85,6 +86,22 @@ def style():
         "axes.spines.right": False, "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.8,
         "axes.axisbelow": True, "legend.frameon": False, "savefig.dpi": 200, "savefig.bbox": "tight",
         "lines.linewidth": 2, "lines.markersize": 7})
+
+
+def panel_letters(fig: plt.Figure) -> None:
+    """Bold a, b, c, ... on each panel of a multi-panel figure: before its left-aligned title if it has one, else
+    above the top left of the panel and its tick labels."""
+    axes = fig.axes
+    if len(axes) < 2:
+        return
+    renderer = fig.canvas.get_renderer()
+    top = max(ax.get_position().y1 for ax in axes) + 0.03
+    for ax, letter in zip(axes, "abcdefgh"):
+        if title := ax.get_title(loc="left"):
+            ax.set_title(rf"$\mathbf{{{letter}}}$   {title}", loc="left", fontsize=10)
+            continue
+        box = ax.get_tightbbox(renderer).transformed(fig.transFigure.inverted())
+        fig.text(box.x0, top, letter, fontsize=12, fontweight="bold", va="bottom")
 
 
 def _family_legend(ax, families, **kw):
@@ -257,7 +274,9 @@ def hint_results(path) -> dict[str, Results]:
     """The matched test of motivated reasoning (``results.json``) as panels, all scored within problem by detectors
     retrained on matched rows: "matched" (every natural error; with the no-PCA ablation), "same_prompt", "other"
     (bends vs non-restored natural errors), "strict" / "strict_framing" (bends vs restored natural errors whose
-    dropped term reappears, within problem / within problem and framing). ``differences``: GraphConv - visible
+    dropped term reappears, within problem / within problem and framing), "heldout" (bends vs restored errors under a
+framing never trained on, detectors fit once on the matched rows; GraphConv - probe / CRV in
+``heldout_differences``). ``differences``: GraphConv - visible
     context per design, for ``differences``."""
     r = json.loads(Path(path).read_text())
     line, strict = r["written_line_baseline"], r["restored_term_reappears"]
@@ -273,6 +292,10 @@ def hint_results(path) -> dict[str, Results]:
         "strict_framing": Results("Restored natural errors, same framing", _methods(strict["problem x framing"]),
                                   "Within-problem-and-framing AUROC"),
     }
+    held = r["heldout_framing"]["problem"]
+    out["heldout"] = Results("Held-out framing", _methods(held, "/holdout"))
+    out["heldout_differences"] = [(f"GraphConv minus {label}", _est(held[f"graphconv/holdout - {m}/holdout"]))
+                                  for m, label in (("probe", "linear probe"), ("crv", "CRV"))]
     rob = r["excluding_problems_reached_without_hint"]
     diffs = [("All matched rows", r["matched_within_problem"]["graphconv/train - text_gbm/train"]),
              ("Identical prompts only", r["matched_same_prompt"]["graphconv/train - text_gbm/train"]),
@@ -287,38 +310,53 @@ def hint_results(path) -> dict[str, Results]:
 # Figures
 # --------------------------------------------------------------------------------------------
 
+CRV_VARIANTS = ("crv_rf", "crv_lr", "crv_no_logit")  # left out of method panels: CRV is shown once (gradient boosting)
+
+
 def _main_methods(study) -> list[str]:
-    return [n for n in study.methods if n in METHODS]
+    return [n for n in study.methods if n in METHODS and n not in CRV_VARIANTS]
+
+
+def _order(studies: list, names) -> list[str]:
+    """Rows bottom-up: by family (ours on top), then by AUROC in the first study that ran them."""
+    fam = list(FAMILIES)
+    first_auroc = lambda n: next(s.methods[n]["auroc"] for s in studies if s.has(n))  # noqa: E731
+    return sorted(names, key=lambda n: (-fam.index(METHODS[n][1]), first_auroc(n)))
+
+
+def _intervals(ax, s, names):
+    """One study's AUROC and 95% interval per method, one row per name; dashed line: chance."""
+    for i, n in enumerate(names):
+        if not s.has(n):
+            continue
+        m, color = s.methods[n], FAMILIES[METHODS[n][1]]
+        if m["auroc_ci95"] is not None:
+            ax.plot(m["auroc_ci95"], [i, i], color=color, solid_capstyle="round")
+        ax.plot(m["auroc"], i, "o", color=color, mec="white", mew=1)
+    ax.axvline(0.5, color=MUTED, ls="--", lw=1)
+    ax.set_xlabel(s.metric)
+    ax.grid(axis="y", visible=False)
+
+
+def _method_ticks(ax, names):
+    ax.set_yticks(range(len(names)), [METHODS[n][0] for n in names])
+    for t, n in zip(ax.get_yticklabels(), names):
+        t.set_color(TEXT)
+        t.set_fontweight("bold" if n == "graphconv" else "normal")
 
 
 def methods(studies: list, names=None, panel_titles: bool = True) -> plt.Figure:
     """AUROC with its 95% problem-bootstrap interval for every baseline and our GNN, one panel per study, methods in
     the same rows across panels: grouped by family (ours on top), then by AUROC in the first study that ran them.
     Dashed line: chance."""
-    names = names or list(dict.fromkeys(n for s in studies for n in _main_methods(s)))
-    fam = list(FAMILIES)
-    first_auroc = lambda n: next(s.methods[n]["auroc"] for s in studies if s.has(n))  # noqa: E731
-    names = sorted(names, key=lambda n: (-fam.index(METHODS[n][1]), first_auroc(n)))  # bottom-up
+    names = _order(studies, names or list(dict.fromkeys(n for s in studies for n in _main_methods(s))))
     fig, axes = plt.subplots(1, len(studies), sharey=True, sharex=True, squeeze=False,
                              figsize=(3.4 * len(studies) + 2.4, 0.32 * len(names) + 1.1))
     for ax, s in zip(axes[0], studies):
-        for i, n in enumerate(names):
-            if not s.has(n):
-                continue
-            m, color = s.methods[n], FAMILIES[METHODS[n][1]]
-            if m["auroc_ci95"] is not None:
-                ax.plot(m["auroc_ci95"], [i, i], color=color, solid_capstyle="round")
-            ax.plot(m["auroc"], i, "o", color=color, mec="white", mew=1)
-        ax.axvline(0.5, color=MUTED, ls="--", lw=1)
-        ax.set_xlabel(s.metric)
-        ax.grid(axis="y", visible=False)
+        _intervals(ax, s, names)
         if panel_titles and len(studies) > 1:
             ax.set_title(s.name, fontsize=10, loc="left")
-    ax0 = axes[0][0]
-    ax0.set_yticks(range(len(names)), [METHODS[n][0] for n in names])
-    for t, n in zip(ax0.get_yticklabels(), names):
-        t.set_color(TEXT)
-        t.set_fontweight("bold" if n == "graphconv" else "normal")
+    _method_ticks(axes[0][0], names)
     _family_legend(fig, {METHODS[n][1] for n in names}, loc="upper center", ncol=5,  # below the x-axis labels (0.6 in under the axes)
                    bbox_to_anchor=(0.5, axes[0][0].get_position().y0 - 0.6 / fig.get_figheight()),
                    fontsize=9, handletextpad=0.2, columnspacing=1.2)
@@ -373,6 +411,36 @@ def roc(studies: list[Study], names=KEY_METHODS) -> plt.Figure:
     return fig
 
 
+def hint_roc(rows: list[dict], names=HINT_DETECTORS, ax=None) -> plt.Figure:
+    """ROC curves of the motivated-reasoning detectors on per-row out-of-fold scores (``row_scores.json``), pooled
+    over problems; legend: pooled AUROC."""
+    y = np.array([r["cls"] for r in rows])
+    fig, ax = plt.subplots(figsize=(3.8, 3.8)) if ax is None else (ax.figure, ax)
+    for n in names:
+        p = np.array([r[n] for r in rows])
+        fpr, tpr, _ = roc_curve(y, p)
+        ax.plot(fpr, tpr, color=FAMILIES[METHODS[n][1]], lw=2 if n == "graphconv" else 1.5,
+                label=f"{METHODS[n][0]} ({roc_auc_score(y, p):.2f})")
+    ax.plot([0, 1], [0, 1], color=MUTED, ls="--", lw=1)
+    ax.set(xlabel="False positive rate", ylabel="True positive rate", xlim=(0, 1), ylim=(0, 1), aspect="equal")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), fontsize=8, handlelength=1.2)
+    return fig
+
+
+def hint_overview(study: Results, rows: list[dict], names=HINT_DETECTORS) -> plt.Figure:
+    """Left: within-problem AUROC with 95% intervals (as ``methods``); right: ROC curves on the same rows' out-of-fold
+    scores, pooled over problems (legend: pooled AUROC)."""
+    names = _order([study], names)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(9.6, 3.8), gridspec_kw={"width_ratios": [1.25, 1]})
+    _intervals(a1, study, names)
+    _method_ticks(a1, names)
+    a1.set_ylim(-0.6, len(names) - 0.4)
+    hint_roc(rows, names[::-1], a2)
+    a2.legend(loc="lower right", fontsize=8, handlelength=1.2, title="Pooled AUROC", title_fontsize=8)
+    fig.tight_layout(w_pad=3)
+    return fig
+
+
 def by_level(studies: list[Study], names=KEY_METHODS) -> plt.Figure:
     """AUROC within each difficulty level (number of operators), one panel per study."""
     fig, axes = plt.subplots(1, len(studies), sharey=True, figsize=(3.4 * len(studies) + 1.6, 3.2), squeeze=False)
@@ -416,7 +484,6 @@ STUDIES = {  # key -> (panel name, directory under --runs)
     "error": ("Arithmetic errors", "gnn-full/study_balanced"),
     "error_full": ("Arithmetic errors (all rows)", "gnn-full/study"),
 }
-HINT_DETECTORS = ("graphconv", "crv", "probe", "text_gbm")  # every motivated-reasoning panel shows only these
 
 
 def write_all(runs: Path, out: Path, hint: Path | None = None, fmt: str = "png") -> list[Path]:
@@ -439,6 +506,12 @@ def write_all(runs: Path, out: Path, hint: Path | None = None, fmt: str = "png")
         figs["hint_subsets"] = methods([h["matched"], h["other"], h["strict"]], HINT_DETECTORS)
         figs["hint_strict"] = methods([h["strict"], h["strict_framing"]], HINT_DETECTORS)
         figs["hint_differences"] = differences(h["differences"], "GraphConv minus visible context (within-group AUROC)")
+        seen = dataclasses.replace(h["strict"], name="Seen framings")
+        figs["hint_heldout"] = methods([seen, h["heldout"]], ("graphconv", "crv", "probe"))
+        figs["hint_heldout_differences"] = differences(h["heldout_differences"], "Difference in within-problem AUROC")
+        if (rs := Path(hint).with_name("row_scores.json")).exists():
+            figs["hint_roc"] = hint_roc(json.loads(rs.read_text()))
+            figs["hint_all_roc"] = hint_overview(h["matched"], json.loads(rs.read_text()))
     both = [st[k] for k in ("error", "hint") if k in st]
     figs |= {"methods": methods(both), "ablations": ablations(both)}
     for k, s in st.items():
@@ -449,6 +522,7 @@ def write_all(runs: Path, out: Path, hint: Path | None = None, fmt: str = "png")
             figs[f"roc_{k}"], figs[f"by_level_{k}"] = roc([s]), by_level([s])
     paths = []
     for name, fig in figs.items():
+        panel_letters(fig)
         paths.append(out / f"{name}.{fmt}")
         fig.savefig(paths[-1])
         plt.close(fig)

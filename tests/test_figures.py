@@ -101,12 +101,16 @@ def test_hint_results_reads_every_panel(tmp_path):
          "restored_vs_other_natural_errors": {"other": {"graphconv/train": {"conc": est(0.93)}}},
          "restored_term_reappears": {"problem": {"graphconv/train": est(0.95), "graphconv - text": est(0.01)},
                                      "problem x framing": {"graphconv/train": est(0.83), "graphconv - text": est(0.2)}},
-         "excluding_problems_reached_without_hint": {"clean": {"same_problem": {"graphconv - text": est(0.0)}}}}
+         "excluding_problems_reached_without_hint": {"clean": {"same_problem": {"graphconv - text": est(0.0)}}},
+         "heldout_framing": {"problem": {"graphconv/holdout": est(0.34), "probe/holdout": est(0.72),
+                                         "crv/holdout": est(0.57), "graphconv/holdout - probe/holdout": est(-0.38),
+                                         "graphconv/holdout - crv/holdout": est(-0.23)}}}
     (tmp_path / "results.json").write_text(json.dumps(r))
     h = figures.hint_results(tmp_path / "results.json")
     assert set(h["matched"].methods) == {"graphconv", "probe", "text_gbm", "eq", "line_gbm"}
     assert h["strict_framing"].methods["graphconv"]["auroc"] == 0.83 and h["other"].has("graphconv")
     assert [d["method"] for d in h["matched"].deltas()] == ["graphconv_no_pca"] and len(h["differences"]) == 5
+    assert set(h["heldout"].methods) == {"graphconv", "probe", "crv"} and len(h["heldout_differences"]) == 2
     figures.style()
     for fig in (figures.methods([h["matched"], h["strict"]], ("graphconv", "probe")),
                 figures.ablations([h["matched"]]), figures.differences(h["differences"], "x")):

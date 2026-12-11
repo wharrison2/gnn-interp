@@ -1257,6 +1257,121 @@
    }
   }
  },
+ "heldout_framing": {
+  "rows": {
+   "natural_error": 40,
+   "motivated": 48
+  },
+  "problems": 33,
+  "problem": {
+   "problems": 33,
+   "pairs": 61,
+   "graphconv/holdout": {
+    "value": 0.3442622950819672,
+    "lo": 0.21204206241519674,
+    "hi": 0.509090909090909
+   },
+   "probe/holdout": {
+    "value": 0.7213114754098361,
+    "lo": 0.5696105160662123,
+    "hi": 0.8656716417910447
+   },
+   "crv_rf/holdout": {
+    "value": 0.6475409836065574,
+    "lo": 0.4810900749547687,
+    "hi": 0.8181818181818182
+   },
+   "crv/holdout": {
+    "value": 0.5737704918032787,
+    "lo": 0.375,
+    "hi": 0.7501024590163934
+   },
+   "text_gbm/holdout": {
+    "value": 0.860655737704918,
+    "lo": 0.7348446196660483,
+    "hi": 0.9636525974025973
+   },
+   "line_gbm/holdout": {
+    "value": 0.319672131147541,
+    "lo": 0.20958254269449716,
+    "hi": 0.46
+   },
+   "graphconv/holdout - text_gbm/holdout": {
+    "value": -0.5163934426229508,
+    "lo": -0.6970454545454546,
+    "hi": -0.29346889055472264
+   },
+   "graphconv/holdout - probe/holdout": {
+    "value": -0.3770491803278689,
+    "lo": -0.5666791044776119,
+    "hi": -0.1773698358800227
+   },
+   "graphconv/holdout - line_gbm/holdout": {
+    "value": 0.0245901639344262,
+    "lo": -0.1122959183673469,
+    "hi": 0.160377358490566
+   },
+   "graphconv/holdout - crv/holdout": {
+    "value": -0.22950819672131145,
+    "lo": -0.4545454545454545,
+    "hi": 0.00038461538461503485
+   }
+  },
+  "problem x example type": {
+   "problems": 12,
+   "pairs": 18,
+   "graphconv/holdout": {
+    "value": 0.1111111111111111,
+    "lo": 0.0,
+    "hi": 0.26666666666666666
+   },
+   "probe/holdout": {
+    "value": 0.6666666666666666,
+    "lo": 0.4,
+    "hi": 0.8947368421052632
+   },
+   "crv_rf/holdout": {
+    "value": 0.6111111111111112,
+    "lo": 0.35294117647058826,
+    "hi": 0.8823529411764706
+   },
+   "crv/holdout": {
+    "value": 0.5555555555555556,
+    "lo": 0.25,
+    "hi": 0.8235294117647058
+   },
+   "text_gbm/holdout": {
+    "value": 0.8611111111111112,
+    "lo": 0.7058823529411765,
+    "hi": 1.0
+   },
+   "line_gbm/holdout": {
+    "value": 0.19444444444444445,
+    "lo": 0.04509943181818184,
+    "hi": 0.39285714285714285
+   },
+   "graphconv/holdout - text_gbm/holdout": {
+    "value": -0.75,
+    "lo": -0.9474342105263158,
+    "hi": -0.5
+   },
+   "graphconv/holdout - probe/holdout": {
+    "value": -0.5555555555555556,
+    "lo": -0.8127757352941176,
+    "hi": -0.25
+   },
+   "graphconv/holdout - line_gbm/holdout": {
+    "value": -0.08333333333333334,
+    "lo": -0.3125,
+    "hi": 0.1111111111111111
+   },
+   "graphconv/holdout - crv/holdout": {
+    "value": -0.4444444444444445,
+    "lo": -0.7394021739130435,
+    "hi": -0.10513157894736853
+   }
+  }
+ },
  "shortcuts": {
   "shortcut_auroc_within_class": {
    "framing=teacher | motivated": {

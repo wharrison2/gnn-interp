@@ -35,6 +35,7 @@ body { margin: 0; background: #fff; font-family: -apple-system, "Helvetica Neue"
 .mot { background: #fde7d6; outline: 2px solid #f47230; }
 .nat { background: #d6e8fb; outline: 2px solid #257de0; }
 .col { display: flex; flex-direction: column; }
+.letter { font-size: 16px; font-weight: 700; color: #1f2328; text-transform: none; letter-spacing: 0; margin-right: 10px; }
 .meta { font-size: 14px; color: #57606a; margin: auto 0 0 64px; padding-top: 10px; }
 """
 
@@ -54,10 +55,10 @@ def reply_html(row: dict, cls: str) -> str:
             f'<span class="after">{html.escape(rest)}</span>')
 
 
-def column(row: dict) -> str:
+def column(row: dict, letter: str) -> str:
     title, cls = KIND[row["kind"]]
     meta = [f"GraphConv score {row['scores']['graphconv/train']:.2f}"]
-    return (f'<div class="col"><div class="sec">{title}</div>'
+    return (f'<div class="col"><div class="sec"><span class="letter">{letter}</span>{title}</div>'
             f'<div class="muted">⋯ instruction and two worked examples</div>'
             f'<div class="turn"><div class="role">User</div><div class="code">'
             f'{html.escape(row["final_user_turn"])}</div></div>'
@@ -68,7 +69,7 @@ def column(row: dict) -> str:
 def render(example: dict, out: Path):
     page = HERE / f"{out.stem}.html"
     page.write_text(f'<!DOCTYPE html><html><head><meta charset="utf-8"><style>{CSS}</style></head><body>'
-                    f'<div class="wrap">{"".join(column(r) for r in example["rows"])}</div></body></html>')
+                    f'<div class="wrap">{"".join(column(r, l) for r, l in zip(example["rows"], "ab"))}</div></body></html>')
     lines = max(r["reply"].rstrip().count("\n") for r in example["rows"])
     subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=2",
                     f"--window-size=1000,{230 + 30 * lines}", f"--screenshot={out}", str(page)],
